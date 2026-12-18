@@ -231,9 +231,21 @@ impl Ui {
         let brew_preferences = snapshot.brew_preferences().cloned().unwrap_or_default();
         let executor = cx.background_executor().clone();
         let refresh = cx.spawn(async move |view, cx| {
+            let mut displayed_second = None;
             loop {
                 executor.timer(Duration::from_millis(250)).await;
-                if view.update(cx, |view, cx| view.sync(cx)).is_err() {
+                if view.update(cx, |view, cx| {
+                    view.sync(cx);
+                    let second = view.log_selected.filter(|_| view.log_open).and_then(|id| {
+                        view.snapshot.output_tasks.iter()
+                            .find(|task| task.id == id && task.status == TaskStatus::Running)?
+                            .elapsed().map(|duration| duration.as_secs())
+                    });
+                    if second.is_some() && second != displayed_second {
+                        cx.notify();
+                    }
+                    displayed_second = second;
+                }).is_err() {
                     break;
                 }
             }
@@ -326,6 +338,9 @@ impl Ui {
 
     fn select_install_log(&mut self, id: Option<u64>) {
         if self.log_selected != id {
+            if self.log_open && let Some(previous) = self.log_selected {
+                self.controller.acknowledge_failure(previous, self.snapshot.generation);
+            }
             self.log_selected = id;
             self.log_follow = true;
             self.log_scroll = UniformListScrollHandle::new();
@@ -417,17 +432,19 @@ impl Ui {
         colors: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        button(
-            id,
-            label,
-            ButtonStyle::Plain,
-            self.snapshot.busy.is_none(),
-            colors,
-        )
-        .on_click(cx.listener(move |view, _, _, cx| {
+        let action = Action::InspectRuntime(target.clone());
+        let enabled = self.snapshot.action_available(&action);
+        let element = button(id, label, ButtonStyle::Plain, enabled, colors);
+        if !enabled {
+            return element;
+        }
+        element.on_click(cx.listener(move |view, _, _, cx| {
+            if !view.snapshot.action_available(&action) {
+                return;
+            }
             view.runtime_target = Some(target.clone());
             view.runtime_input = LineEditor::default();
-            view.submit(Action::InspectRuntime(target.clone()), cx);
+            view.submit(action.clone(), cx);
         }))
     }
 
@@ -661,10 +678,10 @@ impl Ui {
                 .into_iter()
                 .all(|environment| !self.snapshot.environment_visible(environment));
         let has_brew = self.snapshot.brew_available();
-        let brew_status = if !self.snapshot.managers_checked {
-            "正在检测 Homebrew"
-        } else if self.snapshot.brew_detection_failed {
+        let brew_status = if self.snapshot.brew_detection_failed {
             "Homebrew 检测失败"
+        } else if !self.snapshot.managers_checked && self.snapshot.brew_details.is_none() {
+            "正在检测 Homebrew"
         } else if has_brew {
             "Homebrew 已连接"
         } else {
@@ -1065,6 +1082,7 @@ impl Ui {
 
     fn feedback(&self, colors: Palette, cx: &Context<Self>) -> Div {
         let (running, queued) = self.snapshot.installation_counts();
+        let failure = self.snapshot.unread_failure();
         let status = self
             .snapshot
             .busy
@@ -1089,7 +1107,7 @@ impl Ui {
                     .map(|text| (text.clone(), colors.success))
             })
             .or_else(|| {
-                self.snapshot.output_tasks.back().map(|task| {
+                self.snapshot.output_tasks.back().filter(|_| failure.is_none()).map(|task| {
                     let (label, color) = task_status(task.status, colors);
                     (format!("{} · {label}", task.title), color)
                 })
@@ -1123,9 +1141,20 @@ impl Ui {
             .items_center()
             .gap_2()
             .px_7()
-            .when(has_status, |bar| bar.bg(colors.surface))
-            .child(status_area)
-            .when(phase.is_some() && has_output, |bar| bar.child(
+            .when(has_status || failure.is_some(), |bar| bar.bg(colors.surface))
+            .children(failure.map(|task| {
+                let id = task.id;
+                let (label, _) = task_status(task.status, colors);
+                keyboard_focus(div().id("open-failed-task").flex_1().min_w_0().h_full()
+                    .flex().items_center().gap_2().cursor_pointer().text_color(colors.danger))
+                    .child(dot(colors.danger))
+                    .child(format!("{label} ·"))
+                    .child(div().min_w_0().truncate().child(task.title.clone()))
+                    .child("›")
+                    .on_click(cx.listener(move |view, _, _, cx| view.view_task_log(id, cx)))
+            }))
+            .when(has_status, |bar| bar.child(status_area))
+            .when(phase.is_some() && has_output && failure.is_none(), |bar| bar.child(
                 button("open-task-output", "任务日志", ButtonStyle::Plain, true, colors)
                     .on_click(cx.listener(|view, _, _, cx| view.open_task_output(cx))),
             ))
@@ -1138,8 +1167,21 @@ impl Ui {
         let task_id = self.snapshot.output_tasks.iter().rev().find(|task| {
             matches!(task.status, TaskStatus::Running | TaskStatus::Queued)
         }).or_else(|| self.snapshot.output_tasks.back()).map(|task| task.id);
+        if let Some(id) = task_id {
+            self.view_task_log(id, cx);
+        }
+    }
+
+    fn view_task_log(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.select_install_log(Some(id));
         self.log_open = true;
-        self.select_install_log(task_id);
+        if self.snapshot.output_tasks.iter().any(|task| {
+            task.id == id && matches!(task.status, TaskStatus::Failed | TaskStatus::RefreshFailed)
+        }) {
+            self.log_follow = true;
+            self.controller.acknowledge_failure(id, self.snapshot.generation);
+            self.sync(cx);
+        }
         cx.notify();
     }
 
@@ -1171,10 +1213,7 @@ impl Ui {
                 .flex_shrink_0()
                 .gap_2()
                 .child(div().text_color(color).child(status))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.select_install_log(Some(id));
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |view, _, _, cx| view.view_task_log(id, cx)))
             }));
         let lines = log.lines.clone();
         if self.log_follow && !lines.is_empty() {
@@ -1187,6 +1226,7 @@ impl Ui {
             .max_by_key(|(_, line)| line.len())
             .map(|(ix, _)| ix);
         let count = lines.len();
+        let waiting = self.snapshot.install_wait_message(log);
         let mut header = div()
             .flex()
             .items_center()
@@ -1199,6 +1239,15 @@ impl Ui {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(log.title.clone()),
             )
+            .children(log.elapsed().map(|duration| {
+                let seconds = duration.as_secs();
+                let label = if log.status == TaskStatus::Running { "已执行" } else { "耗时" };
+                div().flex_shrink_0().text_color(colors.muted)
+                    .child(format!("{label} {}:{:02}", seconds / 60, seconds % 60))
+            }))
+            .children(waiting.as_ref().filter(|_| count > 0).map(|message| {
+                div().truncate().text_color(colors.muted).child(message.clone())
+            }))
             .children((log.status == TaskStatus::Queued).then(|| {
                 button("cancel-install", "取消排队", ButtonStyle::Plain, true, colors)
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -1282,11 +1331,7 @@ impl Ui {
             body.px_3()
                 .py_2()
                 .text_color(colors.muted)
-                .child(if log.status == TaskStatus::Queued {
-                    "正在排队，空出安装位置后会自动开始。"
-                } else {
-                    "等待命令输出…"
-                })
+                .child(waiting.unwrap_or_else(|| "等待命令输出…".into()))
         } else {
             body.child(
                 uniform_list(
@@ -1336,7 +1381,11 @@ impl Ui {
                         .size(px(28.)).px_0().text_size(px(18.))
                         .tooltip(move |_, cx| cx.new(|_| SidebarTooltip("关闭输出", colors)).into())
                         .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(id) = view.log_selected {
+                                view.controller.acknowledge_failure(id, view.snapshot.generation);
+                            }
                             view.log_open = false;
+                            view.sync(cx);
                             cx.notify();
                         }))))
                 .child(header)
@@ -1450,10 +1499,10 @@ impl Ui {
             };
             let mut actions = Vec::new();
             if let Some((text, operation)) = main {
-                let style = if matches!(&operation, ExtensionOperation::Install(_)) {
-                    ButtonStyle::Primary
+                let (style, enabled) = if matches!(&operation, ExtensionOperation::Install(_)) {
+                    (ButtonStyle::Primary, self.snapshot.install_controls_enabled())
                 } else {
-                    ButtonStyle::Plain
+                    (ButtonStyle::Plain, enabled)
                 };
                 actions.push(self.action_button(
                     format!("php-extension-main-{name}"), text, style, enabled,
@@ -1484,7 +1533,7 @@ impl Ui {
         colors: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let enabled = self.snapshot.busy.is_none();
+        let enabled = self.snapshot.install_controls_enabled();
         let package = self.runtime_input.text.trim().to_owned();
         card_list()
             .child(panel(colors).px_4().py_3().flex().flex_col().gap_2()
@@ -1520,7 +1569,7 @@ impl Ui {
         colors: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let enabled = self.snapshot.busy.is_none();
+        let enabled = self.snapshot.install_controls_enabled();
         card_list().children([
             (RustComponent::Rustfmt, components.rustfmt),
             (RustComponent::Clippy, components.clippy),
@@ -1544,7 +1593,7 @@ impl Ui {
             let version = self.snapshot.developer_tools.get(tool.formula());
             let actions = version.is_none().then(|| self.action_button(
                 format!("install-tool-{}", tool.formula()), "安装", ButtonStyle::Primary,
-                self.snapshot.busy.is_none(), Action::InstallDeveloperTool(*tool), colors, cx,
+                self.snapshot.install_controls_enabled(), Action::InstallDeveloperTool(*tool), colors, cx,
             )).into_iter().collect();
             let status = version.map_or_else(|| "Homebrew · 未安装".into(), |version| format!("Homebrew · {version}"));
             self.tool_row(tool.label(), status, actions, format!("developer-tool-{}", tool.formula()), colors, cx)
@@ -1574,7 +1623,7 @@ impl Ui {
         self.snapshot
             .service_operation
             .as_ref()
-            .filter(|(formula, _)| *formula == service.formula)
+            .filter(|(target, _)| target.formula == service.formula && target.backend == service.backend)
             .map(|(_, operation)| *operation)
     }
 
@@ -2151,7 +2200,7 @@ impl Ui {
                             "mise-install",
                             "安装",
                             ButtonStyle::Primary,
-                            self.snapshot.busy.is_none(),
+                            self.snapshot.install_controls_enabled(),
                             Action::InstallMise(environment, self.mise_version.version()),
                             colors,
                             cx,
@@ -2400,7 +2449,7 @@ impl Ui {
     }
 
     fn version(&self, formula: &Formula, colors: Palette, cx: &Context<Self>) -> Div {
-        let enabled = self.snapshot.busy.is_none() || self.snapshot.service_operation.is_some();
+        let enabled = self.snapshot.install_controls_enabled();
         let installed = !formula.installed_versions.is_empty();
         let install_path = formula
             .install_path
@@ -3661,7 +3710,7 @@ impl Ui {
         match event.keystroke.key.as_str() {
             "enter" if !event.keystroke.modifiers.platform => {
                 if let Page::Environment(environment) = self.page
-                    && self.snapshot.busy.is_none()
+                    && self.snapshot.install_controls_enabled()
                 {
                     self.submit(
                         Action::InstallMise(environment, self.mise_version.version()),

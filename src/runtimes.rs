@@ -4,6 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -331,7 +332,14 @@ impl Mise {
 
     fn run(&self, args: &[&str], offline: bool, proxy: Option<&str>) -> Result<String> {
         let command = self.command(args, offline);
-        command::output(command, &format!("mise {}", args.join(" ")), proxy)
+        let operation = format!("mise {}", args.join(" "));
+        let timeout = match args {
+            ["--version" | "ls" | "which" | "backends", ..] | ["config", "ls", ..]
+            | ["exec", _, "--", _, "which", ..] => 15,
+            ["ls-remote", ..] => 60,
+            _ => return command::output(command, &operation, proxy),
+        };
+        command::output_with_timeout(command, &operation, proxy, Duration::from_secs(timeout))
     }
 
     pub(crate) fn command(&self, args: &[&str], offline: bool) -> Command {

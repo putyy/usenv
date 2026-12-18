@@ -1,8 +1,10 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
-use std::io::{self, Read};
-use std::process::{Command, ExitStatus, Stdio};
+use std::io::{self, Read, Seek};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -42,6 +44,58 @@ pub fn output(mut command: Command, operation: &str, proxy: Option<&str>) -> Res
     let result = command
         .output()
         .with_context(|| format!("无法执行 {operation}"))?;
+    decode_output(result, operation, proxy)
+}
+
+/// For read-only queries. Interrupting an installation or a service change can leave partial state.
+pub fn output_with_timeout(
+    mut command: Command,
+    operation: &str,
+    proxy: Option<&str>,
+    timeout: Duration,
+) -> Result<String> {
+    let proxy = apply_proxy(&mut command, proxy);
+    // Anonymous files let both streams grow without blocking the child while we poll it.
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()
+        .with_context(|| format!("无法执行 {operation}"))?;
+    let started = Instant::now();
+    let mut poll = Duration::from_millis(1);
+    let status = loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if !remaining.is_zero() => {
+                std::thread::sleep(remaining.min(poll));
+                poll = (poll * 2).min(Duration::from_millis(10));
+            }
+            result => {
+                // process_group(0) makes the unreaped child the leader of its own group.
+                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Err(error) = result {
+                    return Err(error).with_context(|| format!("无法读取 {operation} 的退出状态"));
+                }
+                bail!("{operation} 查询超时（{} 秒）", timeout.as_secs_f64());
+            }
+        }
+    };
+    stdout.rewind()?;
+    stderr.rewind()?;
+    let mut result = Output { status, stdout: Vec::new(), stderr: Vec::new() };
+    stdout.read_to_end(&mut result.stdout)?;
+    stderr.read_to_end(&mut result.stderr)?;
+    decode_output(result, operation, proxy)
+}
+
+fn decode_output(result: Output, operation: &str, proxy: Option<&str>) -> Result<String> {
     if result.status.success() {
         return String::from_utf8(result.stdout)
             .with_context(|| format!("无法读取 {operation} 的输出"));
@@ -224,4 +278,44 @@ fn proxy_credentials(proxy: &str) -> Option<&str> {
         .next()
         .and_then(|authority| authority.rsplit_once('@'))
         .map(|(credentials, _)| credentials)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn timed_query_drains_both_streams() -> Result<()> {
+        let child = query("printf '%262144s' a; printf '%262144s' b >&2");
+        let output = output_with_timeout(child, "模拟查询", None, Duration::from_secs(5))?;
+        assert_eq!(output.len(), 262144);
+        assert!(output.ends_with('a'));
+        Ok(())
+    }
+
+    #[test]
+    fn timed_query_redacts_proxy_on_failure() {
+        let child = query(r#"printf '%s' "$http_proxy" >&2; exit 2"#);
+        let proxy = "http://alice:secret@127.0.0.1:1080";
+        let error = output_with_timeout(child, "模拟查询", Some(proxy), Duration::from_secs(5))
+            .unwrap_err().to_string();
+        assert!(error.contains("代理使用了身份验证"));
+        assert!(!error.contains("secret"));
+    }
+
+    #[test]
+    fn timed_query_stops_a_stalled_command() {
+        let child = query("/bin/sleep 30 & wait");
+        let started = Instant::now();
+        let error = output_with_timeout(child, "模拟查询", None, Duration::from_millis(50))
+            .unwrap_err().to_string();
+        assert!(error.contains("模拟查询 查询超时"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

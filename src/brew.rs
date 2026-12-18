@@ -690,20 +690,7 @@ impl Brew {
         let mut services: Vec<_> = self
             .service_info("--all")?
             .into_iter()
-            .filter_map(|info| {
-                let environment = Environment::from_formula(&info.name)?;
-                environment.service_label()?;
-                Some(Service {
-                    backend: ServiceBackend::Homebrew,
-                    running: info.running,
-                    loaded: info.loaded,
-                    auto_start: info.auto_start(),
-                    manageable: info.manageable(),
-                    formula: info.name,
-                    environment,
-                    status: info.status,
-                })
-            })
+            .filter_map(ServiceInfo::into_service)
             .collect();
         services.sort_by(|left, right| {
             left.environment
@@ -711,6 +698,11 @@ impl Brew {
                 .then(left.formula.cmp(&right.formula))
         });
         Ok(services)
+    }
+
+    pub fn service(&self, formula: &str) -> Result<Service> {
+        self.service_state(formula)?.into_service()
+            .with_context(|| format!("不支持的服务 {formula}"))
     }
 
     pub fn prepare_instance(&self, formula: &str, instance: Option<&Instance>) -> Result<()> {
@@ -733,13 +725,10 @@ impl Brew {
         formula: &str,
         action: ServiceAction,
         instance: Option<&Instance>,
-    ) -> Result<()> {
-        ensure!(
-            Environment::from_formula(formula)
-                .and_then(|environment| environment.service_label())
-                .is_some(),
-            "不支持的服务 {formula}"
-        );
+    ) -> Result<Service> {
+        let environment = Environment::from_formula(formula)
+            .filter(|environment| environment.service_label().is_some())
+            .with_context(|| format!("不支持的服务 {formula}"))?;
         let opt = self.opt_path(formula)?;
         let info = self.service_state(formula)?;
         ensure!(info.manageable(), "{formula} 由系统级 Homebrew 服务管理");
@@ -752,10 +741,7 @@ impl Brew {
                 enabled != auto_start && (enabled || info.running)
             }
         };
-        if needs_start
-            && instance.is_none()
-            && let Some(environment) = Environment::from_formula(formula)
-        {
+        if needs_start && instance.is_none() {
             self.check_database_conflict(environment)?;
         }
         let file = if let Some(instance) = instance.filter(|_| needs_start) {
@@ -771,51 +757,43 @@ impl Brew {
         };
         let start = |register| self.start_service(formula, register, file.as_deref());
 
-        match action {
-            ServiceAction::Start if info.running => Ok(()),
-            ServiceAction::Start => {
-                if info.loaded {
-                    stop(auto_start)?;
-                }
-                start(auto_start)
-            }
-            ServiceAction::Stop if !info.running && !info.loaded => Ok(()),
-            ServiceAction::Stop => stop(auto_start),
-            ServiceAction::Restart => {
+        let current = match action {
+            ServiceAction::Start if info.running => info,
+            ServiceAction::Start | ServiceAction::Restart => {
                 if info.running || info.loaded {
                     stop(auto_start)?;
                 }
-                start(auto_start)
+                start(auto_start)?
             }
-            ServiceAction::SetAutoStart(enabled) if enabled == auto_start => Ok(()),
+            ServiceAction::Stop if !info.running && !info.loaded => info,
+            ServiceAction::Stop => stop(auto_start)?,
+            ServiceAction::SetAutoStart(enabled) if enabled == auto_start => info,
             ServiceAction::SetAutoStart(true) => {
                 if info.loaded || info.running {
                     stop(false)?;
                 }
-                if let Err(error) = start(true) {
-                    stop(false).with_context(|| {
-                        format!("登录自启设置失败，且无法清理服务注册\n{error:#}")
-                    })?;
-                    if info.running {
-                        start(false).with_context(|| {
-                            format!("登录自启设置失败，且无法恢复服务\n{error:#}")
+                match start(true) {
+                    Ok(started) if info.running => started,
+                    Ok(_) => stop(true)?,
+                    Err(error) => {
+                        stop(false).with_context(|| {
+                            format!("登录自启设置失败，且无法清理服务注册\n{error:#}")
                         })?;
+                        if info.running {
+                            start(false).with_context(|| {
+                                format!("登录自启设置失败，且无法恢复服务\n{error:#}")
+                            })?;
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
                 }
-                if !info.running {
-                    stop(true)?;
-                }
-                Ok(())
             }
             ServiceAction::SetAutoStart(false) => {
-                stop(false)?;
-                if info.running {
-                    start(false)?;
-                }
-                Ok(())
+                let stopped = stop(false)?;
+                if info.running { start(false)? } else { stopped }
             }
-        }
+        };
+        current.into_service().with_context(|| format!("不支持的服务 {formula}"))
     }
 
     fn service_info(&self, name: &str) -> Result<Vec<ServiceInfo>> {
@@ -833,7 +811,7 @@ impl Brew {
             .with_context(|| format!("未检测到服务 {formula}"))
     }
 
-    fn start_service(&self, formula: &str, register: bool, file: Option<&Path>) -> Result<()> {
+    fn start_service(&self, formula: &str, register: bool, file: Option<&Path>) -> Result<ServiceInfo> {
         let subcommand = if register { "start" } else { "run" };
         let mut args = vec!["services", subcommand, formula];
         let file_arg;
@@ -843,7 +821,8 @@ impl Brew {
             args.push(&file_arg);
         }
         self.output(&args, None)?;
-        let info = self.service_state(formula)?;
+        let info = self.service_state(formula)
+            .with_context(|| format!("{formula} 启动命令已完成，无法确认服务状态，请刷新"))?;
         if info.status == "error" {
             if let Some(exit_code) = info.exit_code {
                 bail!("{formula} 启动后退出（退出码 {exit_code}）");
@@ -856,24 +835,32 @@ impl Brew {
         if register {
             ensure!(info.auto_start(), "{formula} 未注册为登录自启服务");
         }
-        Ok(())
+        Ok(info)
     }
 
-    fn stop_service(&self, formula: &str, keep: bool) -> Result<()> {
+    fn stop_service(&self, formula: &str, keep: bool) -> Result<ServiceInfo> {
         let mut args = vec!["services", "stop"];
         if keep {
             args.push("--keep");
         }
         args.push(formula);
         self.output(&args, None)?;
-        let info = self.service_state(formula)?;
+        let info = self.service_state(formula)
+            .with_context(|| format!("{formula} 停止命令已完成，无法确认服务状态，请刷新"))?;
         ensure!(!info.running && !info.loaded, "{formula} 未能停止");
         ensure!(keep || !info.auto_start(), "{formula} 未能取消登录自启");
-        Ok(())
+        Ok(info)
     }
 
     fn output(&self, args: &[&str], proxy: Option<&str>) -> Result<String> {
-        crate::command::output(self.command(args), &format!("brew {}", args.join(" ")), proxy)
+        let command = self.command(args);
+        let operation = format!("brew {}", args.join(" "));
+        let timeout = match args {
+            ["services", "info", ..] | ["--prefix" | "--version" | "list" | "--caskroom", ..] => 15,
+            ["search" | "info", ..] => 60,
+            _ => return crate::command::output(command, &operation, proxy),
+        };
+        crate::command::output_with_timeout(command, &operation, proxy, Duration::from_secs(timeout))
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -1105,6 +1092,21 @@ struct ServiceInfo {
 }
 
 impl ServiceInfo {
+    fn into_service(self) -> Option<Service> {
+        let environment = Environment::from_formula(&self.name)?;
+        environment.service_label()?;
+        Some(Service {
+            backend: ServiceBackend::Homebrew,
+            running: self.running,
+            loaded: self.loaded,
+            auto_start: self.auto_start(),
+            manageable: self.manageable(),
+            formula: self.name,
+            environment,
+            status: self.status,
+        })
+    }
+
     fn label(&self, formula: &str) -> String {
         self.service_name
             .clone()
@@ -1218,11 +1220,14 @@ mod tests {
             [ -f "$usenv_state" ] || printf 'false false\n' > "$usenv_state"
             read -r usenv_running usenv_registered < "$usenv_state"
             case "$2" in
-                info) printf '[{"name":"redis","running":%s,"loaded":%s,"status":"none","registered":%s}]\n' \
+                info) [ "$3 $4" = '--json redis' ] || exit 2
+                    printf 'info\n' >> "$0.queries"
+                    printf '[{"name":"redis","running":%s,"loaded":%s,"status":"none","registered":%s}]\n' \
                     "$usenv_running" "$usenv_running" "$usenv_registered" ;;
                 start)
                     [ "$usenv_running" != true ] || exit 0
-                    printf 'true true\n' > "$usenv_state" ;;
+                    printf 'true true\n' > "$usenv_state"
+                    [ ! -f "$0.fail" ] || exit 3 ;;
                 run) printf 'true %s\n' "$usenv_registered" > "$usenv_state" ;;
                 stop)
                     [ "$3" = --keep ] || usenv_registered=false
@@ -1233,23 +1238,36 @@ mod tests {
         );
         let brew = fixture.brew();
         fs::create_dir_all(brew.prefix().join("packages/redis")).unwrap();
-        for (action, running, auto_start) in [
-            (ServiceAction::SetAutoStart(true), false, true),
-            (ServiceAction::Start, true, true),
-            (ServiceAction::Stop, false, true),
-            (ServiceAction::Restart, true, true),
-            (ServiceAction::SetAutoStart(false), true, false),
-            (ServiceAction::Restart, true, false),
-            (ServiceAction::SetAutoStart(true), true, true),
+        let queries = fixture.0.join("brew.queries");
+        for (action, running, auto_start, reads) in [
+            (ServiceAction::SetAutoStart(true), false, true, 3),
+            (ServiceAction::SetAutoStart(true), false, true, 1),
+            (ServiceAction::Start, true, true, 2),
+            (ServiceAction::Start, true, true, 1),
+            (ServiceAction::Stop, false, true, 2),
+            (ServiceAction::Stop, false, true, 1),
+            (ServiceAction::Restart, true, true, 2),
+            (ServiceAction::Stop, false, true, 2),
+            (ServiceAction::SetAutoStart(false), false, false, 2),
+            (ServiceAction::Restart, true, false, 2),
+            (ServiceAction::SetAutoStart(true), true, true, 3),
+            (ServiceAction::SetAutoStart(false), true, false, 3),
+            (ServiceAction::Restart, true, false, 3),
         ] {
-            brew.service_action("redis", action, None).unwrap();
-            let state = brew.service_state("redis").unwrap();
+            fs::write(&queries, "").unwrap();
+            let state = brew.service_action("redis", action, None).unwrap();
+            assert_eq!(fs::read_to_string(&queries).unwrap().lines().count(), reads, "{action:?}");
             assert_eq!(
-                (state.running, state.auto_start()),
+                (state.running, state.auto_start),
                 (running, auto_start),
                 "{action:?}"
             );
         }
+
+        fs::write(fixture.0.join("brew.fail"), "").unwrap();
+        assert!(brew.service_action("redis", ServiceAction::SetAutoStart(true), None).is_err());
+        let restored = brew.service("redis").unwrap();
+        assert!(restored.running && !restored.auto_start);
     }
 
     #[test]

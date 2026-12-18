@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,8 @@ pub use crate::language_tools::DeveloperTool;
 pub struct Snapshot {
     pub generation: u64,
     pub managers_checked: bool,
+    brew_inventory_revision: u64,
+    mise_inventory_revision: u64,
     pub brew_path: Option<PathBuf>,
     pub brew_detection_failed: bool,
     pub brew_inventory_error: Option<String>,
@@ -40,12 +42,14 @@ pub struct Snapshot {
     pub formulae: Vec<Formula>,
     pub mise_tools: Vec<MiseTool>,
     pub services: Vec<Service>,
+    // A full Homebrew scan can overlap a restart, even if the final status is unchanged.
+    brew_service_revisions: BTreeMap<String, u64>,
     pub settings: Settings,
     pub service_paths: Option<(String, ServicePaths)>,
     cached_service_paths: BTreeMap<(String, bool), CachedServicePaths>,
     pub app_login: login::LoginStatus,
     pub busy: Option<String>,
-    pub service_operation: Option<(String, ServiceAction)>,
+    pub service_operation: Option<(Service, ServiceAction)>,
     pub notice: Option<String>,
     pub error: Option<String>,
     pub output_tasks: VecDeque<OutputTask>,
@@ -60,6 +64,25 @@ pub struct Snapshot {
     pending_visibility: BTreeMap<Environment, (u64, bool)>,
     pending_theme: Option<(u64, Theme)>,
     pending_parallel_installs: Option<(u64, u8)>,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct MenuSnapshot {
+    pub busy: Option<String>,
+    pub has_error: bool,
+    pub can_refresh: bool,
+    pub installation_counts: (usize, usize),
+    pub services: Vec<MenuService>,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct MenuService {
+    pub formula: String,
+    pub environment: Environment,
+    pub running: bool,
+    pub toggle: ServiceAction,
+    pub enabled: bool,
+    pub can_restart: bool,
 }
 
 #[derive(Clone, Default)]
@@ -180,6 +203,8 @@ pub struct OutputTask {
     pub id: u64,
     pub title: String,
     pub status: TaskStatus,
+    started: Option<Instant>,
+    elapsed: Option<Duration>,
     pub lines: Arc<VecDeque<Arc<str>>>,
     pub omitted_lines: usize,
     pub terminal_install: Option<TerminalInstall>,
@@ -187,18 +212,32 @@ pub struct OutputTask {
     scope: Option<InstallScope>,
     action: Action,
     refresh: Option<RefreshQuery>,
+    // Completion order can differ from submission order, and refresh retries reuse the task ID.
+    unread_failure: Option<u64>,
 }
 
 impl OutputTask {
     fn new(id: u64, title: String, action: Action, scope: Option<InstallScope>, status: TaskStatus) -> Self {
         Self {
             id, title, action, scope, status,
+            started: (status == TaskStatus::Running).then(Instant::now),
+            elapsed: None,
             lines: Arc::default(),
             omitted_lines: 0,
             terminal_install: None,
             command_line_tools_required: false,
             refresh: None,
+            unread_failure: None,
         }
+    }
+
+    pub fn elapsed(&self) -> Option<Duration> {
+        self.started.map(|started| started.elapsed()).or(self.elapsed)
+    }
+
+    fn finish(&mut self, status: TaskStatus) {
+        self.elapsed = self.started.take().map(|started| started.elapsed());
+        self.status = status;
     }
 
     fn append(&mut self, line: &str) {
@@ -259,6 +298,20 @@ impl InstallScope {
     }
 }
 
+fn service_install_scope(service: &Service) -> InstallScope {
+    match service.backend {
+        ServiceBackend::Homebrew => InstallScope::Brew,
+        ServiceBackend::MiseLaunchd => InstallScope::Mise(service.environment),
+    }
+}
+
+enum InstallWait<'a> {
+    Foreground,
+    Service(&'a str),
+    Install(&'a str),
+    Limit,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeTarget {
     Php(String),
@@ -289,7 +342,7 @@ impl RefreshQuery {
 
     fn read(&self, brew: &mut Option<Brew>, snapshot: &mut Snapshot) -> Result<()> {
         match self {
-            Self::BrewInventory => refresh_brew(brew.as_ref().context("未检测到 Homebrew")?, snapshot),
+            Self::BrewInventory => refresh_brew_inventory(brew.as_ref().context("未检测到 Homebrew")?, snapshot),
             Self::BrewSetup | Self::BrewUpdate => {
                 if matches!(self, Self::BrewSetup) {
                     *brew = None;
@@ -299,7 +352,7 @@ impl RefreshQuery {
                 snapshot.brew_path = Some(current.path().to_owned());
                 snapshot.brew_detection_failed = false;
                 snapshot.brew_details = Some(BrewDetails::read(current));
-                refresh_brew(current, snapshot)?;
+                refresh_brew_inventory(current, snapshot)?;
                 refresh_brew_catalog(current, snapshot, matches!(self, Self::BrewUpdate));
                 Ok(())
             }
@@ -340,6 +393,26 @@ impl TerminalInstall {
 }
 
 impl Snapshot {
+    fn menu_snapshot(&self) -> MenuSnapshot {
+        MenuSnapshot {
+            busy: self.busy.clone(),
+            has_error: self.error.is_some() || self.unread_failure().is_some(),
+            can_refresh: self.action_available(&Action::Refresh),
+            installation_counts: self.installation_counts(),
+            services: self.services.iter().map(|service| {
+                let toggle = service.toggle_action();
+                MenuService {
+                    formula: service.formula.clone(),
+                    environment: service.environment,
+                    running: service.running,
+                    toggle,
+                    enabled: self.action_available(&Action::Service(service.formula.clone(), toggle)),
+                    can_restart: service.can_perform(ServiceAction::Restart),
+                }
+            }).collect(),
+        }
+    }
+
     fn service(&self, formula: &str) -> Option<&Service> {
         self.services.iter().find(|service| service.formula == formula)
     }
@@ -434,12 +507,78 @@ impl Snapshot {
         self.pending_parallel_installs.map_or(self.settings.parallel_installs, |(_, limit)| limit)
     }
 
+    pub fn unread_failure(&self) -> Option<&OutputTask> {
+        self.output_tasks.iter()
+            .filter(|task| task.unread_failure.is_some())
+            .max_by_key(|task| task.unread_failure)
+    }
+
     pub fn installation_counts(&self) -> (usize, usize) {
         self.output_tasks.iter().filter(|task| task.scope.is_some()).fold((0, 0), |(running, queued), task| match task.status {
             TaskStatus::Running => (running + 1, queued),
             TaskStatus::Queued => (running, queued + 1),
             _ => (running, queued),
         })
+    }
+
+    pub fn install_controls_enabled(&self) -> bool {
+        self.busy.is_none() || self.service_operation.is_some()
+    }
+
+    fn running_installs(&self) -> impl Iterator<Item = &OutputTask> {
+        self.output_tasks.iter().filter(|task| task.status == TaskStatus::Running && task.scope.is_some())
+    }
+
+    fn install_wait<'a>(
+        &'a self,
+        action: &Action,
+        scope: InstallScope,
+        running: &[&'a OutputTask],
+    ) -> Option<InstallWait<'a>> {
+        if !self.install_controls_enabled() {
+            return Some(InstallWait::Foreground);
+        }
+        if let Some((service, _)) = &self.service_operation
+            && action.install_conflicts_with_service(scope, service)
+        {
+            return Some(InstallWait::Service(&service.formula));
+        }
+        if let Some(task) = running.iter().copied()
+            .find(|task| task.scope.is_some_and(|other| scope.conflicts(other)))
+        {
+            return Some(InstallWait::Install(&task.title));
+        }
+        let limit = self.settings.parallel_installs.min(self.parallel_installs());
+        (running.len() >= usize::from(limit)).then_some(InstallWait::Limit)
+    }
+
+    pub fn install_wait_message(&self, task: &OutputTask) -> Option<String> {
+        if task.status != TaskStatus::Queued {
+            return None;
+        }
+        let running: Vec<_> = self.running_installs().collect();
+        Some(match self.install_wait(&task.action, task.scope?, &running) {
+            Some(InstallWait::Foreground) => "等待当前操作结束".into(),
+            Some(InstallWait::Service(formula)) => format!("等待 {formula} 服务操作结束"),
+            Some(InstallWait::Install(title)) => format!("等待「{title}」结束"),
+            Some(InstallWait::Limit) => "等待空出的并行安装名额".into(),
+            None => "等待开始安装".into(),
+        })
+    }
+
+    fn finish_service_operation(&mut self, result: Result<()>) {
+        if let Some((service, _)) = self.service_operation.take() {
+            if service.backend == ServiceBackend::Homebrew {
+                self.brew_service_revisions.insert(service.formula.clone(), self.generation + 1);
+            }
+            self.invalidate_paths(&service.formula);
+            self.busy = None;
+            match result {
+                Ok(()) => self.notice = Some(format!("已更新 {} 服务", service.formula)),
+                Err(error) => self.error = Some(format!("{error:#}")),
+            }
+            self.generation += 1;
+        }
     }
 
     pub fn active_install(&self, action: &Action) -> Option<TaskStatus> {
@@ -469,10 +608,14 @@ impl Snapshot {
         {
             return false;
         }
-        if let Action::Service(formula, operation) = action
-            && !self.service(formula).is_some_and(|service| service.can_perform(*operation))
-        {
-            return false;
+        if let Action::Service(formula, operation) = action {
+            return self.busy.is_none() && self.service(formula).is_some_and(|service| {
+                service.can_perform(*operation) && !self.running_installs().any(|task| {
+                    task.scope.is_some_and(|scope| {
+                        task.action.install_conflicts_with_service(scope, service)
+                    })
+                })
+            });
         }
         if matches!(action, Action::CheckUpdate) {
             return !matches!(self.update, UpdateStatus::Checking) && self.update.phase().is_none();
@@ -487,9 +630,7 @@ impl Snapshot {
             return self.active_install(action).is_none();
         }
         self.busy.is_none() && action.foreground_scope(self).is_none_or(|scope| {
-            !self.output_tasks.iter().any(|task| {
-                task.status == TaskStatus::Running && task.scope.is_some_and(|running| running.conflicts(scope))
-            })
+            !self.running_installs().any(|task| task.scope.is_some_and(|running| running.conflicts(scope)))
         })
     }
 }
@@ -560,10 +701,7 @@ impl Action {
         match self {
             Self::SetMiseGlobal(..) => Some(InstallScope::MiseSetup),
             Self::Service(formula, _) | Self::DiagnoseService(formula) => {
-                snapshot.service(formula).map(|service| match service.backend {
-                    ServiceBackend::Homebrew => InstallScope::Brew,
-                    ServiceBackend::MiseLaunchd => InstallScope::Mise(service.environment),
-                })
+                snapshot.service(formula).map(service_install_scope)
             }
             Self::SetDefault(_) | Self::SetManaged(..) | Self::SaveBrewPreferences(_)
             | Self::PhpExtension(..) => {
@@ -572,6 +710,25 @@ impl Action {
             Self::CreateSite { .. } => Some(InstallScope::Brew),
             _ => None,
         }
+    }
+
+    fn install_conflicts_with_service(&self, scope: InstallScope, service: &Service) -> bool {
+        if !scope.conflicts(service_install_scope(service)) {
+            return false;
+        }
+        let package = match self {
+            Self::Install(package) | Self::OpenTerminalInstall(TerminalInstall::Formula(package))
+            | Self::PhpExtension(package, ..) => package,
+            Self::InstallDeveloperTool(_) | Self::OpenTerminalInstall(TerminalInstall::DeveloperTool(_))
+            | Self::NpmChange(..) | Self::InstallRustComponent(..) => return false,
+            _ => return true,
+        };
+        let Some(package) = Environment::from_formula(package) else {
+            return true;
+        };
+        service.environment == package || matches!((service.environment, package),
+            (Environment::Mysql, Environment::Mariadb) | (Environment::Mariadb, Environment::Mysql)
+        )
     }
 
     fn log_title(&self) -> Option<String> {
@@ -669,9 +826,19 @@ pub enum Preference {
 }
 
 enum Request {
-    Action(Action),
+    Action(Action, mpsc::Sender<Request>),
+    Refresh(mpsc::Sender<Request>),
+    FinishRefresh {
+        sender: mpsc::Sender<Request>,
+        started: u64,
+        source: Option<Brew>,
+        login: login::LoginStatus,
+        result: Result<()>,
+    },
+    RunService(mpsc::Sender<Request>),
+    FinishService(Option<Service>, Result<()>),
     RememberProject(PathBuf, u64),
-    StartupCatalog(Brew, CatalogUpdate),
+    Catalog(u64, Brew, CatalogUpdate),
     QueueInstall(QueuedInstall),
     FinishInstall(Box<FinishedInstall>),
     Preference {
@@ -693,6 +860,7 @@ struct FinishedInstall {
     brew: Option<Brew>,
     snapshot: Snapshot,
     result: Result<()>,
+    brew_services: Option<Result<Vec<Service>>>,
 }
 
 #[derive(Clone)]
@@ -724,6 +892,16 @@ impl Controller {
 
     pub fn snapshot(&self) -> Snapshot {
         self.state.lock().unwrap().clone()
+    }
+
+    pub fn menu_snapshot(&self) -> (u64, MenuSnapshot) {
+        let state = self.state.lock().unwrap();
+        (state.generation, state.menu_snapshot())
+    }
+
+    pub fn menu_snapshot_if_changed(&self, generation: u64) -> Option<(u64, MenuSnapshot)> {
+        let state = self.state.lock().unwrap();
+        (state.generation != generation).then(|| (state.generation, state.menu_snapshot()))
     }
 
     pub fn dismiss_update_notice(&self, version: &str) {
@@ -888,15 +1066,33 @@ impl Controller {
             state.terminal_report = None;
             state.current_java = CurrentJavaStatus::Idle;
         }
-        state.busy = Some(action.progress());
-        state.service_operation = match &action {
-            Action::Service(formula, operation) => Some((formula.clone(), *operation)),
-            _ => None,
+        let progress = action.progress();
+        let request = match action {
+            Action::Refresh => Request::Refresh(self.sender.clone()),
+            Action::Service(formula, operation) => {
+                let Some(service) = state.service(&formula).cloned() else {
+                    return;
+                };
+                state.service_operation = Some((service, operation));
+                Request::RunService(self.sender.clone())
+            }
+            action => Request::Action(action, self.sender.clone()),
         };
-        if self.sender.send(Request::Action(action)).is_err() {
+        state.busy = Some(progress);
+        if self.sender.send(request).is_err() {
             state.busy = None;
             state.service_operation = None;
             state.error = Some("后台操作已停止，请重新打开应用。".into());
+        }
+    }
+
+    pub fn acknowledge_failure(&self, id: u64, displayed_generation: u64) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(task) = state.output_tasks.iter_mut().find(|task| task.id == id)
+            && task.unread_failure.is_some_and(|generation| generation <= displayed_generation)
+        {
+            task.unread_failure = None;
+            state.generation += 1;
         }
     }
 
@@ -931,13 +1127,17 @@ impl Controller {
             }
             let task = &mut state.output_tasks[index];
             task.status = TaskStatus::Queued;
+            task.elapsed = None;
+            task.unread_failure = None;
             task.append("已排队重新读取状态");
             state.generation += 1;
             let job = QueuedInstall { id, scope, action, sender: self.sender.clone() };
             if self.sender.send(Request::QueueInstall(job)).is_err() {
                 fail_task(&mut state, id, "后台任务已停止，请重新打开应用。".into());
             }
-        } else if task.status == TaskStatus::Failed {
+        } else if task.status == TaskStatus::Failed && state.action_available(&action) {
+            state.output_tasks[index].unread_failure = None;
+            state.generation += 1;
             drop(state);
             self.submit(action);
         }
@@ -1004,7 +1204,7 @@ fn run_terminal_check(
             defaults.push(report.summary);
             snapshot.terminal_report = Some((environment, defaults.join("\n")));
             if let Some(task) = snapshot.output_tasks.iter_mut().find(|task| task.id == id) {
-                task.status = TaskStatus::Finished;
+                task.finish(TaskStatus::Finished);
                 task.append("终端检测完成");
             }
             prune_task_history(&mut snapshot, id);
@@ -1021,26 +1221,56 @@ fn run_worker(
     mut saved: SavedInventory,
 ) {
     let mut brew = None;
-    let mut startup_catalog_pending = startup_inventory(&state, &mut brew, startup_sender, &mut saved);
+    let mut pending_catalog = startup_inventory(&state, &mut brew, startup_sender, &mut saved);
     let mut queued = VecDeque::new();
-    let mut running = BTreeMap::new();
+    let mut poll: Option<std::thread::JoinHandle<()>> = None;
     loop {
         match receiver.recv_timeout(Duration::from_secs(15)) {
-            Ok(Request::Action(action)) => {
+            Ok(Request::Refresh(sender)) => {
+                pending_catalog = None;
+                if let Err(error) = start_refresh(&state, brew.clone(), sender) {
+                    let mut snapshot = state.lock().unwrap();
+                    snapshot.busy = None;
+                    snapshot.error = Some(format!("{error:#}"));
+                    snapshot.generation += 1;
+                }
+            }
+            Ok(Request::FinishRefresh { sender, started, source, login, result }) => {
+                let mut snapshot = state.lock().unwrap();
+                if snapshot.brew_inventory_revision <= started {
+                    brew = source;
+                }
+                snapshot.app_login = login;
+                snapshot.busy = None;
+                if let Err(error) = result {
+                    snapshot.error.get_or_insert_with(|| format!("{error:#}"));
+                }
+                snapshot.generation += 1;
+                let address = snapshot.settings.proxy.clone();
+                saved.update(&snapshot);
+                drop(snapshot);
+                saved.save();
+                pending_catalog = brew.as_ref().and_then(|source| {
+                    request_catalog(sender, source.clone(), address, started, true)
+                });
+            }
+            Ok(Request::Action(action, sender)) => {
                 let mut snapshot = state.lock().unwrap().clone();
                 let refresh_catalog = matches!(
-                    &action, Action::Refresh | Action::SetProxy(_) | Action::SaveBrewPreferences(_)
+                    &action, Action::SetProxy(_) | Action::SaveBrewPreferences(_)
                 );
-                let save_inventory = matches!(&action, Action::Refresh | Action::SetMiseGlobal(..));
+                let save_inventory = matches!(&action, Action::SetMiseGlobal(..));
                 let java_changed = matches!(&action, Action::SetMiseGlobal(Environment::Java, ..));
-                if refresh_catalog {
-                    startup_catalog_pending = false;
-                }
                 let tools_task = match &action {
                     Action::InstallCommandLineTools(id) => Some(*id),
                     _ => None,
                 };
                 let result = execute(action, &mut brew, &mut snapshot, &|_| {});
+                if refresh_catalog && result.is_ok() {
+                    pending_catalog = brew.as_ref().and_then(|source| {
+                        request_catalog(sender, source.clone(), snapshot.settings.proxy.clone(), snapshot.generation, true)
+                    });
+                }
                 if save_inventory {
                     saved.update(&snapshot);
                 }
@@ -1049,7 +1279,6 @@ fn run_worker(
                     snapshot.error = Some(format!("{error:#}"));
                 }
                 snapshot.busy = None;
-                snapshot.service_operation = None;
                 let mut state = state.lock().unwrap();
                 snapshot.generation = state.generation + 1;
                 snapshot.pending_visibility = std::mem::take(&mut state.pending_visibility);
@@ -1075,9 +1304,42 @@ fn run_worker(
                     saved.save();
                 }
             }
-            Ok(Request::StartupCatalog(source, update)) => {
-                if startup_catalog_pending
-                    && let Some(current) = brew.as_ref().filter(|brew| brew.same_installation(&source))
+            Ok(Request::RunService(sender)) => {
+                let mut snapshot = state.lock().unwrap().clone();
+                let Some((service, operation)) = snapshot.service_operation.take() else {
+                    continue;
+                };
+                let service_brew = brew.clone();
+                let started = std::thread::Builder::new().spawn(move || {
+                    let (service, result) = operate_service(&service, operation, service_brew.as_ref(), &snapshot)
+                        .unwrap_or_else(|error| (None, Err(error)));
+                    let _ = sender.send(Request::FinishService(service, result));
+                });
+                if let Err(error) = started {
+                    state.lock().unwrap().finish_service_operation(Err(anyhow::anyhow!(
+                        "无法启动服务操作：{error}"
+                    )));
+                }
+            }
+            Ok(Request::FinishService(service, result)) => {
+                let mut snapshot = state.lock().unwrap();
+                if let Some(service) = service {
+                    if let Some(current) = snapshot.services.iter_mut().find(|current| {
+                        current.backend == service.backend && current.formula == service.formula
+                    }) {
+                        *current = service;
+                    } else {
+                        snapshot.services.push(service);
+                    }
+                }
+                snapshot.finish_service_operation(result);
+            }
+            Ok(Request::Catalog(revision, source, update)) => {
+                if pending_catalog != Some(revision) {
+                    continue;
+                }
+                pending_catalog = None;
+                if let Some(current) = brew.as_ref().filter(|brew| brew.same_installation(&source))
                 {
                     let mut formulae = state.lock().unwrap().formulae.clone();
                     let warning = current.apply_catalog(update, &mut formulae);
@@ -1088,7 +1350,6 @@ fn run_worker(
                     }
                     snapshot.generation += 1;
                 }
-                startup_catalog_pending = false;
             }
             Ok(Request::QueueInstall(job)) => queued.push_back(job),
             Ok(Request::RememberProject(directory, id)) => {
@@ -1102,14 +1363,8 @@ fn run_worker(
                 }
             }
             Ok(Request::FinishInstall(job)) => {
-                running.remove(&job.id);
-                let mut snapshot = state.lock().unwrap();
-                let inventory_changed = finish_install(&mut snapshot, &mut brew, *job);
-                if inventory_changed {
-                    saved.update(&snapshot);
-                }
-                drop(snapshot);
-                if inventory_changed {
+                if finish_install(&state, &mut brew, *job) {
+                    saved.update(&state.lock().unwrap());
                     saved.save();
                 }
             }
@@ -1167,25 +1422,43 @@ fn run_worker(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let login = login::status();
-                let services = brew.as_ref().and_then(|brew: &Brew| brew.services().ok());
-                let tools = state.lock().unwrap().mise_tools.clone();
-                let elastic = elasticsearch_services(&tools);
-                let mut snapshot = state.lock().unwrap();
-                let mut service_changed = replace_services(&mut snapshot, elastic, ServiceBackend::MiseLaunchd);
-                if let Some(services) = services {
-                    service_changed |= replace_services(&mut snapshot, services, ServiceBackend::Homebrew);
-                }
-                let login_changed = snapshot.app_login != login;
-                snapshot.app_login = login;
-                if service_changed || login_changed {
-                    snapshot.generation += 1;
+                if poll.as_ref().is_none_or(std::thread::JoinHandle::is_finished) {
+                    poll = poll_services(&state, brew.clone());
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        start_installs(&state, &brew, &mut queued, &mut running, &mut startup_catalog_pending);
+        start_installs(&state, &brew, &mut queued, &mut pending_catalog);
     }
+}
+
+fn poll_services(state: &Arc<Mutex<Snapshot>>, brew: Option<Brew>) -> Option<std::thread::JoinHandle<()>> {
+    let (generation, tools) = {
+        let snapshot = state.lock().unwrap();
+        if snapshot.busy.is_some() {
+            return None;
+        }
+        (snapshot.generation, snapshot.mise_tools.clone())
+    };
+    let state = state.clone();
+    std::thread::Builder::new().spawn(move || {
+        let login = login::status();
+        let services = brew.and_then(|brew| brew.services().ok());
+        let elastic = elasticsearch_services(&tools);
+        let mut snapshot = state.lock().unwrap();
+        // Never publish an idle poll over a more recent user action or inventory.
+        if snapshot.generation != generation {
+            return;
+        }
+        let mut changed = replace_services(&mut snapshot, elastic, ServiceBackend::MiseLaunchd);
+        if let Some(services) = services {
+            changed |= replace_services(&mut snapshot, services, ServiceBackend::Homebrew);
+        }
+        if changed || snapshot.app_login != login {
+            snapshot.app_login = login;
+            snapshot.generation += 1;
+        }
+    }).ok()
 }
 
 fn startup_inventory(
@@ -1193,70 +1466,60 @@ fn startup_inventory(
     brew: &mut Option<Brew>,
     sender: mpsc::Sender<Request>,
     saved: &mut SavedInventory,
-) -> bool {
+) -> Option<u64> {
     let mut detected = state.lock().unwrap().clone();
-    let result = scan_local(brew, &mut detected);
-    saved.update(&detected);
+    let result = scan_local(state, brew, &mut detected);
     let address = detected.settings.proxy.clone();
     {
         let mut snapshot = state.lock().unwrap();
-        snapshot.managers_checked = detected.managers_checked;
-        snapshot.brew_path = detected.brew_path;
-        snapshot.brew_detection_failed = detected.brew_detection_failed;
-        snapshot.brew_inventory_error = detected.brew_inventory_error;
-        snapshot.mise_inventory_errors = detected.mise_inventory_errors;
-        snapshot.brew_details = detected.brew_details;
-        snapshot.mise = detected.mise;
-        snapshot.mise_version = detected.mise_version;
-        snapshot.replace_brew_formulae(detected.formulae);
-        snapshot.mise_tools = detected.mise_tools;
-        snapshot.developer_tools = detected.developer_tools;
-        snapshot.services = detected.services;
+        saved.update(&snapshot);
+        snapshot.managers_checked = true;
         snapshot.app_login = detected.app_login;
-        if snapshot.busy.is_none() {
-            snapshot.error = result.err().map(|error| format!("{error:#}")).or(detected.error);
+        if snapshot.busy.is_none() && snapshot.error.is_none() {
+            snapshot.error = result.err().map(|error| format!("{error:#}"));
         }
         snapshot.generation += 1;
     }
     saved.save();
-    let Some(source) = brew.as_ref().filter(|brew| brew.catalog_needs_refresh()).cloned() else {
-        return false;
-    };
+    let source = brew.as_ref().filter(|brew| brew.catalog_needs_refresh())?;
+    request_catalog(sender, source.clone(), address, 0, false)
+}
+
+// Only the latest request may publish, including after proxy or mirror changes.
+fn request_catalog(
+    sender: mpsc::Sender<Request>,
+    source: Brew,
+    address: String,
+    revision: u64,
+    force: bool,
+) -> Option<u64> {
     std::thread::Builder::new().spawn(move || {
         let proxy = (!address.is_empty()).then_some(address.as_str());
-        let update = source.fetch_catalog(proxy, false);
-        let _ = sender.send(Request::StartupCatalog(source, update));
-    }).is_ok()
+        let update = source.fetch_catalog(proxy, force);
+        let _ = sender.send(Request::Catalog(revision, source, update));
+    }).ok().map(|_| revision)
 }
 
 fn runnable_install(
     queued: &VecDeque<QueuedInstall>,
-    running: &BTreeMap<u64, InstallScope>,
-    limit: u8,
+    snapshot: &Snapshot,
 ) -> Option<usize> {
-    if running.len() >= usize::from(limit) {
-        return None;
-    }
-    queued.iter().position(|job| !running.values().any(|scope| job.scope.conflicts(*scope)))
+    let running: Vec<_> = snapshot.running_installs().collect();
+    queued.iter().position(|job| snapshot.install_wait(&job.action, job.scope, &running).is_none())
 }
 
 fn start_installs(
     state: &Arc<Mutex<Snapshot>>,
     brew: &Option<Brew>,
     queued: &mut VecDeque<QueuedInstall>,
-    running: &mut BTreeMap<u64, InstallScope>,
-    startup_catalog_pending: &mut bool,
+    pending_catalog: &mut Option<u64>,
 ) {
     while !queued.is_empty() {
         let mut current = state.lock().unwrap();
-        if current.busy.is_some() {
-            return;
-        }
-        let limit = current.settings.parallel_installs.min(current.parallel_installs());
-        let Some(index) = runnable_install(queued, running, limit) else {
+        let Some(index) = runnable_install(queued, &current) else {
             return;
         };
-        let Some(QueuedInstall { id, action, scope, sender }) = queued.remove(index) else {
+        let Some(QueuedInstall { id, action, sender, .. }) = queued.remove(index) else {
             return;
         };
         let Some(task) = current.output_tasks.iter_mut()
@@ -1264,9 +1527,10 @@ fn start_installs(
             continue;
         };
         task.status = TaskStatus::Running;
+        task.started = Some(Instant::now());
         let refresh = task.refresh.clone();
         if matches!(&action, Action::UpdateHomebrew) {
-            *startup_catalog_pending = false;
+            *pending_catalog = None;
         }
         current.generation += 1;
         let mut snapshot = current.clone();
@@ -1277,7 +1541,6 @@ fn start_installs(
 
         let mut brew = brew.clone();
         let worker_state = state.clone();
-        running.insert(id, scope);
         let worker = std::thread::Builder::new().spawn(move || {
             let log = |line: &str| append_task_line(&worker_state, id, line);
             let result = match refresh {
@@ -1290,20 +1553,49 @@ fn start_installs(
                 }
                 None => execute(action.clone(), &mut brew, &mut snapshot, &log),
             };
+            let brew_services = brew.as_ref()
+                .filter(|_| brew_inventory_changed(&action, &result, snapshot.notice.is_some()))
+                .map(|brew| {
+                    // Compare with the start of this read, not a possibly long installation.
+                    snapshot.generation = worker_state.lock().unwrap().generation;
+                    read_brew_services(brew)
+                });
             let _ = sender.send(Request::FinishInstall(Box::new(FinishedInstall {
-                id, action, brew, snapshot, result,
+                id, action, brew, snapshot, result, brew_services,
             })));
         });
         if let Err(error) = worker {
-            running.remove(&id);
             fail_task(&mut state.lock().unwrap(), id, format!("无法启动安装任务：{error}"));
         }
     }
 }
 
-fn finish_install(state: &mut Snapshot, brew: &mut Option<Brew>, job: FinishedInstall) -> bool {
-    let FinishedInstall { id, action, brew: job_brew, snapshot, result } = job;
-    let refresh_failed = result.as_ref().is_err_and(|error| error.is::<RefreshQuery>());
+fn brew_inventory_changed(action: &Action, result: &Result<()>, has_notice: bool) -> bool {
+    match action {
+        Action::OpenHomebrewInstaller | Action::UpdateHomebrew | Action::Install(_)
+        | Action::InstallDeveloperTool(_) | Action::OpenTerminalInstall(TerminalInstall::Formula(_)
+            | TerminalInstall::DeveloperTool(_)) => result.is_ok(),
+        Action::ChangeBrew(..) | Action::OpenTerminalInstall(TerminalInstall::PackageChange(..)) => {
+            result.is_ok() || (!result.as_ref().is_err_and(|error| error.is::<RefreshQuery>()) && has_notice)
+        }
+        _ => false,
+    }
+}
+
+fn finish_install(state: &Mutex<Snapshot>, brew: &mut Option<Brew>, job: FinishedInstall) -> bool {
+    let FinishedInstall { id, action, brew: job_brew, mut snapshot, result, brew_services } = job;
+    let failed_query = result.as_ref().err().and_then(|error| error.downcast_ref::<RefreshQuery>());
+    let refresh_failed = failed_query.is_some();
+    let brew_inventory_changed = brew_services.is_some();
+    let brew_services = brew_services.and_then(|services| match services {
+        Ok(services) => Some(services),
+        Err(error) => {
+            snapshot.error.get_or_insert_with(|| format!("{error:#}"));
+            None
+        }
+    });
+    let mut current = state.lock().unwrap();
+    let state = &mut *current;
     if result.is_ok() || refresh_failed {
         let java_changed = match &action {
             Action::InstallMise(Environment::Java, _) | Action::UninstallMise(Environment::Java, ..) => true,
@@ -1318,9 +1610,7 @@ fn finish_install(state: &mut Snapshot, brew: &mut Option<Brew>, job: FinishedIn
             state.current_java = CurrentJavaStatus::Idle;
         }
     }
-    if let Some(error) = result.as_ref().err()
-        && let Some(query) = error.downcast_ref::<RefreshQuery>()
-    {
+    if let (Err(error), Some(query)) = (&result, failed_query) {
         let reason = format!("{error:#}");
         match query {
             RefreshQuery::BrewInventory | RefreshQuery::BrewSetup | RefreshQuery::BrewUpdate => {
@@ -1367,9 +1657,7 @@ fn finish_install(state: &mut Snapshot, brew: &mut Option<Brew>, job: FinishedIn
                     state.runtime_details = None;
                 }
             }
-            inventory_changed = result.is_ok() || (!refresh_failed && snapshot.notice.is_some() && matches!(
-                &action, Action::ChangeBrew(..) | Action::OpenTerminalInstall(TerminalInstall::PackageChange(..))
-            ));
+            inventory_changed = brew_inventory_changed;
             if inventory_changed {
                 let mut formulae = snapshot.formulae.clone();
                 if let Some(brew) = brew.as_ref() {
@@ -1377,9 +1665,9 @@ fn finish_install(state: &mut Snapshot, brew: &mut Option<Brew>, job: FinishedIn
                 }
                 state.replace_brew_formulae(formulae);
                 state.developer_tools = snapshot.developer_tools.clone();
-                replace_services(state, snapshot.services.iter().filter(|service| {
-                    service.backend == ServiceBackend::Homebrew
-                }).cloned().collect(), ServiceBackend::Homebrew);
+                if let Some(services) = brew_services {
+                    merge_install_services(state, services, snapshot.generation);
+                }
                 state.brew_inventory_error = None;
             }
         }
@@ -1441,10 +1729,20 @@ fn finish_install(state: &mut Snapshot, brew: &mut Option<Brew>, job: FinishedIn
         _ => (),
     }
 
+    let failed_inventory = failed_query.is_some_and(|query| !matches!(query, RefreshQuery::Runtime(_)));
+    if inventory_changed || failed_inventory {
+        match action.install_scope() {
+            Some(InstallScope::Brew) => state.brew_inventory_revision = state.generation + 1,
+            Some(InstallScope::MiseSetup | InstallScope::Mise(_)) => {
+                state.mise_inventory_revision = state.generation + 1;
+            }
+            _ => (),
+        }
+    }
     if let Some(task) = state.output_tasks.iter_mut().find(|task| task.id == id) {
         match result {
             Ok(()) => {
-                task.status = TaskStatus::Finished;
+                task.finish(TaskStatus::Finished);
                 task.append(snapshot.notice.as_deref().unwrap_or("已完成"));
                 if let Some(warning) = snapshot.error {
                     for line in warning.lines() {
@@ -1469,7 +1767,7 @@ fn finish_install(state: &mut Snapshot, brew: &mut Option<Brew>, job: FinishedIn
                     };
                 }
                 task.command_line_tools_required = error.is::<php_extensions::CommandLineToolsRequired>();
-                task_failed(task, format!("{error:#}"));
+                task_failed(task, format!("{error:#}"), state.generation + 1);
             }
         }
     }
@@ -1494,18 +1792,19 @@ fn append_task_line(state: &Mutex<Snapshot>, id: u64, line: &str) {
 
 fn fail_task(state: &mut Snapshot, id: u64, error: String) {
     if let Some(task) = state.output_tasks.iter_mut().find(|task| task.id == id) {
-        task_failed(task, error);
+        task_failed(task, error, state.generation + 1);
     }
     prune_task_history(state, id);
     state.generation += 1;
 }
 
-fn task_failed(task: &mut OutputTask, error: String) {
-    task.status = if task.refresh.is_some() {
+fn task_failed(task: &mut OutputTask, error: String, generation: u64) {
+    task.unread_failure = Some(generation);
+    task.finish(if task.refresh.is_some() {
         TaskStatus::RefreshFailed
     } else {
         TaskStatus::Failed
-    };
+    });
     for line in error.lines() {
         task.append(line);
     }
@@ -1521,6 +1820,24 @@ fn prune_task_history(state: &mut Snapshot, latest: u64) {
     {
         state.output_tasks.remove(index);
     }
+}
+
+fn merge_install_services(state: &mut Snapshot, mut services: Vec<Service>, started: u64) {
+    for current in state.services.iter().filter(|s| s.backend == ServiceBackend::Homebrew) {
+        let pending = state.service_operation.as_ref().is_some_and(|(target, _)| {
+            target.backend == current.backend && target.formula == current.formula
+        });
+        let newer = state.brew_service_revisions.get(&current.formula).is_some_and(|rev| *rev > started);
+        if !pending && !newer {
+            continue;
+        }
+        if let Some(entry) = services.iter_mut().find(|s| s.formula == current.formula) {
+            *entry = current.clone();
+        } else {
+            services.push(current.clone());
+        }
+    }
+    replace_services(state, services, ServiceBackend::Homebrew);
 }
 
 fn replace_services(snapshot: &mut Snapshot, services: Vec<Service>, backend: ServiceBackend) -> bool {
@@ -1558,22 +1875,7 @@ fn execute(
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<()> {
     match action {
-        Action::Refresh => {
-            snapshot.service_paths = None;
-            snapshot.cached_service_paths.clear();
-            snapshot.service_report = None;
-            let settings = load_settings();
-            if let Ok(settings) = &settings {
-                snapshot.settings = settings.clone();
-            }
-            snapshot.runtime_details = None;
-            let local = scan_local(brew, snapshot);
-            if let Some(brew) = brew.as_ref() {
-                refresh_brew_catalog(brew, snapshot, true);
-            }
-            local?;
-            settings?;
-        }
+        Action::Refresh => unreachable!("refresh publishes each manager as it finishes"),
         Action::OpenHomebrewInstaller => {
             if Brew::detect()?.is_none() {
                 setup::install_homebrew_in_terminal(proxy(&snapshot.settings), log)?;
@@ -1600,7 +1902,6 @@ fn execute(
                 preferences: Ok(preferences),
             });
             snapshot.notice = Some("已保存 Homebrew 配置".into());
-            refresh_brew_catalog(brew, snapshot, true);
         }
         Action::OpenTerminalInstall(install) => {
             let brew = brew.as_ref().context("请先检测 Homebrew")?;
@@ -1616,7 +1917,7 @@ fn execute(
                     };
                     brew.install_in_terminal(formula, proxy(&snapshot.settings), developer_tool, log)?;
                     snapshot.notice = Some(format!("已在终端安装 {formula}"));
-                    refresh_brew(brew, snapshot).context(RefreshQuery::BrewInventory)?;
+                    refresh_brew_inventory(brew, snapshot).context(RefreshQuery::BrewInventory)?;
                 }
             }
         }
@@ -1661,7 +1962,7 @@ fn execute(
             );
             brew.install(&formula, proxy(&snapshot.settings), log)?;
             snapshot.notice = Some(format!("已安装 {formula}"));
-            refresh_brew(brew, snapshot).context(RefreshQuery::BrewInventory)?;
+            refresh_brew_inventory(brew, snapshot).context(RefreshQuery::BrewInventory)?;
         }
         Action::InstallMise(environment, version) => {
             let mise = snapshot.mise.as_ref().context("请先刷新以检测 Mise")?;
@@ -1823,7 +2124,7 @@ fn execute(
             let brew = brew.as_ref().context("请先检测 Homebrew")?;
             brew.install_developer_tool(tool.formula(), proxy(&snapshot.settings), log)?;
             snapshot.notice = Some(format!("已安装 {}", tool.label()));
-            refresh_brew(brew, snapshot).context(RefreshQuery::BrewInventory)?;
+            refresh_brew_inventory(brew, snapshot).context(RefreshQuery::BrewInventory)?;
         }
         Action::SetMiseGlobal(environment, name, version) => {
             let mise = snapshot.mise.as_ref().context("请先刷新以检测 Mise")?;
@@ -1847,31 +2148,7 @@ fn execute(
             snapshot.settings = SettingsStore::discover()?.clear_default(&family)?;
             snapshot.notice = Some("已清除默认版本，新开的 zsh 将使用原有 PATH。".into());
         }
-        Action::Service(formula, action) => {
-            let service = snapshot.service(&formula).context("未找到该服务，请刷新")?;
-            let (backend, environment) = (service.backend, service.environment);
-            snapshot.invalidate_paths(&formula);
-            match backend {
-                ServiceBackend::MiseLaunchd => {
-                    let tools = snapshot.mise_tools_for_operation(environment)?;
-                    let instance = elasticsearch_instance(&tools, &formula)?;
-                    let operation = instance.operate(&launch_domain()?, action);
-                    let services = elasticsearch_services(&tools);
-                    replace_services(snapshot, services, backend);
-                    operation?;
-                }
-                ServiceBackend::Homebrew => {
-                    let brew = brew.as_ref().context("请先刷新以检测 Homebrew")?;
-                    let instance = snapshot.settings.managed_services.contains(&formula)
-                        .then(|| managed_instance(&formula)).transpose()?;
-                    let operation = brew.service_action(&formula, action, instance.as_ref());
-                    let refreshed = brew.services().map(|services| replace_services(snapshot, services, backend));
-                    operation?;
-                    refreshed?;
-                }
-            }
-            snapshot.notice = Some(format!("已更新 {formula} 服务"));
-        }
+        Action::Service(..) => unreachable!("service operations run on a separate worker"),
         Action::OpenConfig(formula, ConfigKind::Service)
             if snapshot.service(&formula).is_some_and(|service| service.backend == ServiceBackend::MiseLaunchd) =>
         {
@@ -1936,9 +2213,6 @@ fn execute(
         Action::SetProxy(address) => {
             snapshot.settings = SettingsStore::discover()?.set_proxy(&address)?;
             snapshot.notice = Some("已保存安装代理".into());
-            if let Some(brew) = brew.as_ref() {
-                refresh_brew_catalog(brew, snapshot, true);
-            }
         }
         Action::AppLogin(enabled) => {
             let operation = login::set_enabled(enabled);
@@ -1960,6 +2234,39 @@ fn execute(
     Ok(())
 }
 
+fn operate_service(
+    service: &Service,
+    action: ServiceAction,
+    brew: Option<&Brew>,
+    snapshot: &Snapshot,
+) -> Result<(Option<Service>, Result<()>)> {
+    let formula = &service.formula;
+    match service.backend {
+        ServiceBackend::MiseLaunchd => {
+            let tools = snapshot.mise_tools_for_operation(service.environment)?;
+            let instance = elasticsearch_instance(&tools, formula)?;
+            let domain = launch_domain()?;
+            let result = instance.operate(&domain, action);
+            let current = instance.service(&domain);
+            let result = result.and_then(|()| {
+                ensure!(current.status != "unknown", "服务操作已完成，无法读取最新状态，请刷新");
+                Ok(())
+            });
+            Ok((Some(current), result))
+        }
+        ServiceBackend::Homebrew => {
+            let brew = brew.context("请先刷新以检测 Homebrew")?;
+            let instance = snapshot.settings.managed_services.contains(formula)
+                .then(|| managed_instance(formula)).transpose()?;
+            // A failed restart may already have stopped the service.
+            Ok(match brew.service_action(formula, action, instance.as_ref()) {
+                Ok(current) => (Some(current), Ok(())),
+                Err(error) => (brew.service(formula).ok(), Err(error)),
+            })
+        }
+    }
+}
+
 fn change_brew_package(
     brew: &Brew,
     snapshot: &mut Snapshot,
@@ -1977,7 +2284,7 @@ fn change_brew_package(
     let before = snapshot.formulae.iter().find(|entry| entry.name == formula)
         .map(|entry| entry.installed_versions.clone());
     let result = brew.change_package(formula, change, proxy(&snapshot.settings), in_terminal, log);
-    let refreshed = refresh_brew(brew, snapshot);
+    let refreshed = refresh_brew_inventory(brew, snapshot);
     if refreshed.is_ok() {
         let changed = snapshot.formulae.iter().find(|entry| entry.name == formula)
             .map(|entry| &entry.installed_versions) != before.as_ref();
@@ -2063,22 +2370,105 @@ fn proxy(settings: &Settings) -> Option<&str> {
     (!settings.proxy.is_empty()).then_some(settings.proxy.as_str())
 }
 
-fn scan_local(brew: &mut Option<Brew>, snapshot: &mut Snapshot) -> Result<()> {
-    snapshot.app_login = login::status();
-    snapshot.managers_checked = true;
-    let mise = Mise::detect();
-    if snapshot.mise.as_ref().map(Mise::path) != mise.as_ref().map(Mise::path) {
-        snapshot.mise_tools.clear();
-        replace_services(snapshot, Vec::new(), ServiceBackend::MiseLaunchd);
-    }
-    snapshot.mise = mise;
-    snapshot.mise_version = snapshot.mise.as_ref().and_then(|mise| mise.version().ok());
-    snapshot.mise_configs = None;
-    let mise_result = refresh_mise(snapshot).context("无法读取 Mise 已安装版本");
+fn start_refresh(
+    state: &Arc<Mutex<Snapshot>>,
+    mut source: Option<Brew>,
+    sender: mpsc::Sender<Request>,
+) -> Result<()> {
+    // Reload settings in order with preference writes. Scans publish only inventory fields.
+    let settings = load_settings();
+    let mut snapshot = {
+        let mut live = state.lock().unwrap();
+        live.service_paths = None;
+        live.cached_service_paths.clear();
+        live.service_report = None;
+        live.runtime_details = None;
+        if let Ok(settings) = &settings {
+            live.settings = settings.clone();
+        }
+        live.generation += 1;
+        live.clone()
+    };
+    let state = state.clone();
+    std::thread::Builder::new().spawn(move || {
+        let result = scan_local(&state, &mut source, &mut snapshot).and(settings.map(|_| ()));
+        let _ = sender.send(Request::FinishRefresh {
+            sender: sender.clone(),
+            started: snapshot.generation,
+            source,
+            login: snapshot.app_login,
+            result,
+        });
+    }).context("无法启动环境检测")?;
+    Ok(())
+}
 
+fn scan_local(state: &Mutex<Snapshot>, brew: &mut Option<Brew>, snapshot: &mut Snapshot) -> Result<()> {
+    snapshot.app_login = login::status();
+    let started = snapshot.generation;
+    let scan_mise = || {
+        let mut detected = Snapshot { generation: started, mise: Mise::detect(), ..Snapshot::default() };
+        detected.mise_version = detected.mise.as_ref().and_then(|mise| mise.version().ok());
+        let result = refresh_mise(&mut detected).context("无法读取 Mise 已安装版本");
+        let mut live = state.lock().unwrap();
+        merge_inventory(&mut live, &detected, ServiceBackend::MiseLaunchd);
+        live.generation += 1;
+        result
+    };
+    let (brew_result, mise_result) = std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().spawn_scoped(scope, scan_mise);
+        let brew_result = scan_brew(brew, snapshot);
+        {
+            let mut live = state.lock().unwrap();
+            merge_inventory(&mut live, snapshot, ServiceBackend::Homebrew);
+            live.generation += 1;
+        }
+        let mise_result = match worker {
+            Ok(worker) => worker.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Mise 检测线程意外退出"))),
+            Err(_) => scan_mise(),
+        };
+        (brew_result, mise_result)
+    });
+    match (brew_result, mise_result) {
+        (Err(brew), Err(mise)) => Err(anyhow::anyhow!("{brew:#}\n{mise:#}")),
+        (brew, mise) => brew.and(mise),
+    }
+}
+
+// Only publish the completed manager. Tasks, preferences and the other manager
+// may all have changed since the scan began.
+fn merge_inventory(live: &mut Snapshot, detected: &Snapshot, backend: ServiceBackend) {
+    match backend {
+        ServiceBackend::MiseLaunchd if live.mise_inventory_revision > detected.generation => return,
+        ServiceBackend::Homebrew if live.brew_inventory_revision > detected.generation => return,
+        ServiceBackend::MiseLaunchd => {
+            let same_path = live.mise.as_ref().map(Mise::path) == detected.mise.as_ref().map(Mise::path);
+            live.mise = detected.mise.clone();
+            live.mise_version = detected.mise_version.clone();
+            live.mise_configs = None;
+            live.mise_inventory_errors = detected.mise_inventory_errors.clone();
+            if same_path && !detected.mise_inventory_errors.is_empty() {
+                return;
+            }
+            live.mise_tools = detected.mise_tools.clone();
+        }
+        ServiceBackend::Homebrew => {
+            live.brew_path = detected.brew_path.clone();
+            live.brew_detection_failed = detected.brew_detection_failed;
+            live.brew_inventory_error = detected.brew_inventory_error.clone();
+            live.brew_details = detected.brew_details.clone();
+            live.replace_brew_formulae(detected.formulae.clone());
+            live.developer_tools = detected.developer_tools.clone();
+        }
+    }
+    let services = detected.services.iter().filter(|s| s.backend == backend).cloned().collect();
+    replace_services(live, services, backend);
+}
+
+fn scan_brew(brew: &mut Option<Brew>, snapshot: &mut Snapshot) -> Result<()> {
     snapshot.brew_detection_failed = false;
     snapshot.brew_details = None;
-    let brew_result = match Brew::detect() {
+    match Brew::detect() {
         Ok(Some(detected)) => {
             if !brew.as_ref().is_some_and(|current| current.same_installation(&detected)) {
                 if snapshot.brew_path.as_deref().is_some_and(|path| path != detected.path()) {
@@ -2091,7 +2481,9 @@ fn scan_local(brew: &mut Option<Brew>, snapshot: &mut Snapshot) -> Result<()> {
             snapshot.brew_path = Some(detected.path().to_owned());
             let brew = brew.as_ref().unwrap_or(&detected);
             snapshot.brew_details = Some(BrewDetails::read(brew));
-            refresh_brew(brew, snapshot)
+            refresh_brew_inventory(brew, snapshot)?;
+            replace_services(snapshot, read_brew_services(brew)?, ServiceBackend::Homebrew);
+            Ok(())
         }
         Ok(None) => {
             *brew = None;
@@ -2108,24 +2500,20 @@ fn scan_local(brew: &mut Option<Brew>, snapshot: &mut Snapshot) -> Result<()> {
             snapshot.brew_inventory_error = Some(format!("{error:#}"));
             Err(error)
         }
-    };
-    match (brew_result, mise_result) {
-        (Err(brew), Err(mise)) => Err(anyhow::anyhow!("{brew:#}\n{mise:#}")),
-        (brew, mise) => brew.and(mise),
     }
 }
 
-fn refresh_brew(brew: &Brew, snapshot: &mut Snapshot) -> Result<()> {
+fn refresh_brew_inventory(brew: &Brew, snapshot: &mut Snapshot) -> Result<()> {
     let result = brew.inventory();
     snapshot.brew_inventory_error = result.as_ref().err().map(|error| format!("{error:#}"));
     let inventory = result?;
     snapshot.replace_brew_formulae(inventory.formulae);
     snapshot.developer_tools = inventory.developer_tools;
-    match brew.services().context("无法读取 Homebrew 服务状态") {
-        Ok(services) => { replace_services(snapshot, services, ServiceBackend::Homebrew); }
-        Err(error) => { snapshot.error = Some(format!("{error:#}")); }
-    }
     Ok(())
+}
+
+fn read_brew_services(brew: &Brew) -> Result<Vec<Service>> {
+    brew.services().context("无法读取 Homebrew 服务状态")
 }
 
 fn refresh_brew_catalog(brew: &Brew, snapshot: &mut Snapshot, force: bool) {
@@ -2183,6 +2571,113 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inventory_results_merge_in_either_order_without_replacing_other_state() {
+        let local = Service {
+            formula: "elasticsearch@8".into(),
+            environment: Environment::Elasticsearch,
+            backend: ServiceBackend::MiseLaunchd,
+            running: true,
+            loaded: true,
+            auto_start: false,
+            manageable: true,
+            status: "none".into(),
+        };
+        let redis = Service {
+            formula: "redis".into(),
+            environment: Environment::Redis,
+            backend: ServiceBackend::Homebrew,
+            ..local.clone()
+        };
+        let brew = Snapshot {
+            brew_path: Some("/brew".into()),
+            services: vec![redis.clone(), Service { running: false, ..local.clone() }],
+            ..Snapshot::default()
+        };
+        let mise = Snapshot {
+            mise_version: Some("1".into()),
+            services: vec![local.clone()],
+            ..Snapshot::default()
+        };
+        let a = (&brew, ServiceBackend::Homebrew);
+        let b = (&mise, ServiceBackend::MiseLaunchd);
+        for order in [[a, b], [b, a]] {
+            let mut live = Snapshot {
+                error: Some("existing failure".into()),
+                pending_parallel_installs: Some((5, 2)),
+                ..Snapshot::default()
+            };
+            for (detected, backend) in order {
+                merge_inventory(&mut live, detected, backend);
+            }
+            assert_eq!(live.brew_path, brew.brew_path);
+            assert_eq!(live.mise_version, mise.mise_version);
+            assert_eq!(live.services.len(), 2);
+            assert_eq!(live.service("elasticsearch@8"), Some(&local));
+            assert_eq!(live.service("redis"), Some(&redis));
+            assert_eq!(live.error.as_deref(), Some("existing failure"));
+            assert_eq!(live.pending_parallel_installs, Some((5, 2)));
+        }
+    }
+
+    #[test]
+    fn a_late_scan_does_not_revert_a_completed_install() {
+        let mut live = Snapshot {
+            brew_inventory_revision: 5,
+            brew_path: Some("/new/brew".into()),
+            ..Snapshot::default()
+        };
+        let detected = Snapshot {
+            generation: 4,
+            brew_path: Some("/old/brew".into()),
+            mise_version: Some("2".into()),
+            ..Snapshot::default()
+        };
+        merge_inventory(&mut live, &detected, ServiceBackend::Homebrew);
+        merge_inventory(&mut live, &detected, ServiceBackend::MiseLaunchd);
+        assert_eq!(live.brew_path.as_deref(), Some(Path::new("/new/brew")));
+        assert_eq!(live.mise_version.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn install_scan_during_restart_keeps_the_verified_service_and_adds_new_services() {
+        let redis = Service {
+            formula: "redis".into(),
+            environment: Environment::Redis,
+            backend: ServiceBackend::Homebrew,
+            running: true,
+            loaded: true,
+            auto_start: false,
+            manageable: true,
+            status: "none".into(),
+        };
+        let stopped = Service { running: false, loaded: false, ..redis.clone() };
+        let nginx = Service {
+            formula: "nginx".into(),
+            environment: Environment::Nginx,
+            ..stopped.clone()
+        };
+        for finish_first in [true, false] {
+            let mut state = Snapshot {
+                services: vec![redis.clone()],
+                service_operation: Some((redis.clone(), ServiceAction::Restart)),
+                ..Snapshot::default()
+            };
+            if finish_first {
+                state.finish_service_operation(Ok(()));
+            }
+            merge_install_services(&mut state, vec![stopped.clone(), nginx.clone()], 0);
+            assert_eq!(state.service("redis"), Some(&redis));
+            assert_eq!(state.service("nginx"), Some(&nginx));
+            if !finish_first {
+                state.finish_service_operation(Ok(()));
+            }
+            let next_scan = state.generation;
+            merge_install_services(&mut state, vec![stopped.clone()], next_scan);
+            assert_eq!(state.service("redis"), Some(&stopped));
+        }
+    }
+
+    #[test]
     fn failed_mise_scan_preserves_its_cache_while_brew_updates() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mise = Mise::for_test(directory.path());
@@ -2203,7 +2698,9 @@ mod tests {
         };
         saved.restore(&mut snapshot);
         snapshot.developer_tools.insert("ruff".into(), "1".into());
-        assert!(refresh_mise(&mut snapshot).is_err());
+        let mut detected = Snapshot { mise: snapshot.mise.clone(), ..Snapshot::default() };
+        assert!(refresh_mise(&mut detected).is_err());
+        merge_inventory(&mut snapshot, &detected, ServiceBackend::MiseLaunchd);
         assert_eq!(snapshot.mise_tools[0].version, "22");
         assert!(snapshot.mise_inventory_errors.contains_key(&Environment::Node));
         saved.update(&snapshot);
@@ -2233,9 +2730,12 @@ mod tests {
             action: Action::UpdateHomebrew,
             brew: None,
             snapshot: old,
+            brew_services: None,
             result: Err(anyhow::anyhow!("brew list failed").context(RefreshQuery::BrewInventory)),
         };
-        assert!(!finish_install(&mut live, &mut None, job));
+        let live = Mutex::new(live);
+        assert!(!finish_install(&live, &mut None, job));
+        let live = live.lock().unwrap();
         assert_eq!(live.developer_tools.get("ruff").unwrap(), "2");
         assert!(live.brew_inventory_error.is_some());
     }
@@ -2270,6 +2770,61 @@ mod tests {
     }
 
     #[test]
+    fn independent_brew_install_and_service_start_can_overlap() -> Result<()> {
+        let redis = Service {
+            formula: "redis".into(),
+            environment: Environment::Redis,
+            backend: ServiceBackend::Homebrew,
+            running: false,
+            loaded: false,
+            auto_start: false,
+            status: "none".into(),
+            manageable: true,
+        };
+        let mariadb = Service {
+            formula: "mariadb".into(),
+            environment: Environment::Mariadb,
+            ..redis.clone()
+        };
+        let mut snapshot = Snapshot { services: vec![redis, mariadb], ..Snapshot::default() };
+        let start_redis = Action::Service("redis".into(), ServiceAction::Start);
+        let start_mariadb = Action::Service("mariadb".into(), ServiceAction::Start);
+        let running = |action: Action| OutputTask::new(
+            1, action.log_title().unwrap(), action.clone(), action.install_scope(), TaskStatus::Running,
+        );
+
+        snapshot.output_tasks.push_back(running(Action::Install("mysql".into())));
+        assert!(snapshot.action_available(&start_redis));
+        assert!(!snapshot.action_available(&start_mariadb));
+        snapshot.output_tasks[0] = running(Action::Install("redis".into()));
+        assert!(!snapshot.action_available(&start_redis));
+        snapshot.output_tasks[0] = running(Action::UpdateHomebrew);
+        assert!(!snapshot.action_available(&start_redis));
+
+        snapshot.output_tasks.clear();
+        let (sender, receiver) = mpsc::channel();
+        let controller = Controller { state: Arc::new(Mutex::new(snapshot)), sender };
+        controller.submit(start_redis);
+        assert!(matches!(receiver.try_recv()?, Request::RunService(_)));
+
+        let mut queued = VecDeque::new();
+        for formula in ["redis", "mysql@8.4"] {
+            controller.submit(Action::Install(formula.into()));
+            let Request::QueueInstall(job) = receiver.try_recv()? else {
+                panic!("expected a queued install");
+            };
+            queued.push_back(job);
+        }
+        let mut snapshot = controller.snapshot();
+        assert_eq!(runnable_install(&queued, &snapshot), Some(1));
+        assert_eq!(snapshot.install_wait_message(&snapshot.output_tasks[0]).as_deref(),
+            Some("等待 redis 服务操作结束"));
+        snapshot.finish_service_operation(Ok(()));
+        assert_eq!(runnable_install(&queued, &snapshot), Some(0));
+        Ok(())
+    }
+
+    #[test]
     fn reopening_a_cached_path_does_not_submit_a_command() {
         let mut snapshot = Snapshot::default();
         for formula in ["mysql", "redis"] {
@@ -2297,7 +2852,37 @@ mod tests {
 
         controller.state.lock().unwrap().invalidate_paths("mysql");
         controller.submit(Action::ShowPaths("mysql".into()));
-        assert!(matches!(receiver.try_recv(), Ok(Request::Action(Action::ShowPaths(_)))));
+        assert!(matches!(receiver.try_recv(), Ok(Request::Action(Action::ShowPaths(_), _))));
+    }
+
+    #[test]
+    fn unread_failures_follow_completion_order_and_refresh_retries() -> Result<()> {
+        let (sender, receiver) = mpsc::channel();
+        let controller = Controller { state: Arc::default(), sender };
+        controller.submit(Action::Install("redis".into()));
+        controller.submit(Action::InstallMise(Environment::Go, "latest".into()));
+        let Request::QueueInstall(first) = receiver.try_recv()? else { panic!("expected Redis") };
+        let Request::QueueInstall(second) = receiver.try_recv()? else { panic!("expected Go") };
+        {
+            let mut state = controller.state.lock().unwrap();
+            fail_task(&mut state, second.id, "go failed".into());
+            state.output_tasks[0].refresh = Some(RefreshQuery::BrewInventory);
+            fail_task(&mut state, first.id, "brew list failed".into());
+            state.notice = Some("已更新 nginx 服务".into());
+        }
+        let displayed = controller.snapshot();
+        assert_eq!(displayed.unread_failure().unwrap().id, first.id);
+        controller.retry_task(first.id);
+        assert_eq!(controller.snapshot().unread_failure().unwrap().id, second.id);
+        fail_task(&mut controller.state.lock().unwrap(), first.id, "retry failed".into());
+        controller.acknowledge_failure(first.id, displayed.generation);
+        let retried = controller.snapshot();
+        assert_eq!(retried.unread_failure().unwrap().id, first.id);
+        controller.acknowledge_failure(first.id, retried.generation);
+        assert_eq!(controller.snapshot().unread_failure().unwrap().id, second.id);
+        controller.retry_task(second.id);
+        assert!(controller.snapshot().unread_failure().is_none());
+        Ok(())
     }
 
     #[test]
@@ -2339,14 +2924,13 @@ esac
                 &controller.state,
                 &None,
                 &mut VecDeque::from([job]),
-                &mut BTreeMap::new(),
-                &mut false,
+                &mut None,
             );
             let Request::FinishInstall(job) = receiver.recv_timeout(Duration::from_secs(5))? else {
                 panic!("expected a finished job");
             };
-            let mut state = controller.state.lock().unwrap();
-            finish_install(&mut state, &mut None, *job);
+            finish_install(&controller.state, &mut None, *job);
+            let state = controller.state.lock().unwrap();
             let expected = if attempt == 2 {
                 TaskStatus::Finished
             } else {
@@ -2374,14 +2958,22 @@ esac
             pending(3, Action::InstallMise(Environment::Node, "22".into())),
             pending(4, Action::InstallMise(Environment::Go, "latest".into())),
         ]);
-        let mut running = BTreeMap::from([(1, InstallScope::Brew)]);
-        assert_eq!(runnable_install(&queued, &running, 1), None);
-        assert_eq!(runnable_install(&queued, &running, 2), Some(1));
-        running.insert(5, InstallScope::Mise(Environment::Node));
-        assert_eq!(runnable_install(&queued, &running, 2), None);
-        assert_eq!(runnable_install(&queued, &running, 3), Some(2));
-        running.remove(&1);
-        assert_eq!(runnable_install(&queued, &running, 2), Some(0));
+        let running = |id, action: Action| OutputTask::new(
+            id, action.log_title().unwrap(), action.clone(), action.install_scope(), TaskStatus::Running,
+        );
+        let mut snapshot = Snapshot::default();
+        snapshot.output_tasks.push_back(running(1, Action::Install("mysql".into())));
+        snapshot.settings.parallel_installs = 1;
+        assert_eq!(runnable_install(&queued, &snapshot), None);
+        snapshot.settings.parallel_installs = 2;
+        assert_eq!(runnable_install(&queued, &snapshot), Some(1));
+        snapshot.output_tasks.push_back(running(5, Action::InstallMise(Environment::Node, "20".into())));
+        assert_eq!(runnable_install(&queued, &snapshot), None);
+        snapshot.settings.parallel_installs = 3;
+        assert_eq!(runnable_install(&queued, &snapshot), Some(2));
+        snapshot.output_tasks[0].status = TaskStatus::Finished;
+        snapshot.settings.parallel_installs = 2;
+        assert_eq!(runnable_install(&queued, &snapshot), Some(0));
     }
 
     #[test]

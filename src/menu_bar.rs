@@ -11,8 +11,8 @@ use objc2_foundation::{NSDictionary, NSMutableAttributedString, NSNumber, NSRang
 use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIconBuilder};
 
-use crate::service::{Service, ServiceAction};
-use crate::controller::{Action, Controller, Snapshot};
+use crate::controller::{Action, Controller, MenuService, MenuSnapshot};
+use crate::service::ServiceAction;
 use crate::show_window;
 
 const OPEN: &str = "open";
@@ -21,16 +21,15 @@ const QUIT: &str = "quit";
 const SHOW_ERROR: &str = "show-error";
 
 pub fn install(controller: Controller, cx: &mut App) -> Result<()> {
-    let snapshot = controller.snapshot();
+    let (mut generation, mut displayed) = controller.menu_snapshot();
     let tray = TrayIconBuilder::new()
         .with_icon(menu_icon()?)
         .with_icon_as_template(true)
         .with_tooltip("Usenv")
-        .with_menu(Box::new(build_menu(&snapshot)?))
+        .with_menu(Box::new(build_menu(&displayed)?))
         .build()?;
     let executor = cx.background_executor().clone();
     cx.spawn(async move |cx| {
-        let mut displayed = snapshot;
         loop {
             executor.timer(Duration::from_millis(200)).await;
             while let Ok(event) = MenuEvent::receiver().try_recv() {
@@ -53,14 +52,17 @@ pub fn install(controller: Controller, cx: &mut App) -> Result<()> {
                     }
                 }
             }
-            if let Some(current) = controller.snapshot_if_changed(displayed.generation) {
-                if menu_changed(&displayed, &current) {
+            if let Some((revision, current)) = controller.menu_snapshot_if_changed(generation) {
+                generation = revision;
+                if displayed != current {
                     match build_menu(&current) {
-                        Ok(menu) => tray.set_menu(Some(Box::new(menu))),
+                        Ok(menu) => {
+                            tray.set_menu(Some(Box::new(menu)));
+                            displayed = current;
+                        }
                         Err(error) => eprintln!("usenv 菜单栏刷新失败：{error:#}"),
                     }
                 }
-                displayed = current;
             }
         }
     })
@@ -79,45 +81,23 @@ fn service_action(id: &str) -> Option<(&str, ServiceAction)> {
     Some((formula, action))
 }
 
-fn menu_changed(before: &Snapshot, after: &Snapshot) -> bool {
-    let same_services = before.services.len() == after.services.len()
-        && before
-            .services
-            .iter()
-            .zip(&after.services)
-            .all(|(old, new)| {
-                let action = Action::Service(old.formula.clone(), old.toggle_action());
-                old.formula == new.formula
-                    && old.backend == new.backend
-                    && old.environment == new.environment
-                    && old.running == new.running
-                    && old.loaded == new.loaded
-                    && old.manageable == new.manageable
-                    && before.action_available(&action) == after.action_available(&action)
-            });
-    before.busy != after.busy
-        || before.error.is_some() != after.error.is_some()
-        || before.installation_counts() != after.installation_counts()
-        || !same_services
-}
-
-fn build_menu(snapshot: &Snapshot) -> Result<Menu> {
+fn build_menu(snapshot: &MenuSnapshot) -> Result<Menu> {
     let menu = Menu::new();
     let idle = snapshot.busy.is_none();
     menu.append(&MenuItem::with_id(OPEN, "主界面", true, None))?;
-    menu.append(&MenuItem::with_id(REFRESH, "刷新环境", idle, None))?;
+    menu.append(&MenuItem::with_id(REFRESH, "刷新环境", snapshot.can_refresh, None))?;
     menu.append(&PredefinedMenuItem::separator())?;
 
     if let Some(busy) = &snapshot.busy {
         menu.append(&MenuItem::new(busy, false, None))?;
     }
-    let (running, queued) = snapshot.installation_counts();
+    let (running, queued) = snapshot.installation_counts;
     if running + queued > 0 {
         menu.append(&MenuItem::new(
             format!("安装任务 · {running} 项执行中 · {queued} 项排队"), false, None,
         ))?;
     }
-    if snapshot.error.is_some() {
+    if snapshot.has_error {
         menu.append(&MenuItem::with_id(SHOW_ERROR, "查看操作错误…", true, None))?;
     }
     if snapshot.services.is_empty() && idle {
@@ -133,22 +113,19 @@ fn build_menu(snapshot: &Snapshot) -> Result<Menu> {
             Some((_, version)) => format!("{label} {version}"),
             None => label.to_owned(),
         };
-        let action = service.toggle_action();
-        let (key, title_for_action) = if action == ServiceAction::Stop {
+        let (key, title_for_action) = if service.toggle == ServiceAction::Stop {
             ("stop", "停止")
         } else {
             ("start", "启动")
         };
-        let sub = Submenu::new(title, snapshot.action_available(
-            &Action::Service(service.formula.clone(), action),
-        ));
+        let sub = Submenu::new(title, service.enabled);
         sub.append(&MenuItem::with_id(
             format!("{key}:{}", service.formula),
             title_for_action,
             true,
             None,
         ))?;
-        if service.can_perform(ServiceAction::Restart) {
+        if service.can_restart {
             sub.append(&MenuItem::with_id(
                 format!("restart:{}", service.formula),
                 "重启",
@@ -167,7 +144,7 @@ fn build_menu(snapshot: &Snapshot) -> Result<Menu> {
     Ok(menu)
 }
 
-fn align_status_dots(menu: &Menu, first_service: usize, services: &[Service]) {
+fn align_status_dots(menu: &Menu, first_service: usize, services: &[MenuService]) {
     // The tray uses this same native context menu, which stays owned by `menu`.
     let native = unsafe { &*menu.ns_menu().cast::<NSMenu>() };
     let font = NSFont::menuFontOfSize(0.0);
