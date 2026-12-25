@@ -15,15 +15,19 @@ use crate::config::{self, ConfigKind, ServicePaths};
 use crate::diagnostics::{self, CurrentJava, ServiceReport};
 use crate::elasticsearch::{Elasticsearch, launch_domain};
 use crate::instance::Instance;
-use crate::language_tools::{self, NpmInfo, RustComponent, RustComponents, ToolRuntime};
+use crate::language_tools::{self, NpmInfo, NpmSelection, RustComponent, RustComponents, ToolRuntime};
 use crate::login;
+use crate::php_compatibility::{self, Compatibility};
 use crate::php_extensions::{self, Extension, ExtensionInfo, Operation as ExtensionOperation};
 use crate::runtimes::{Mise, MiseTool};
 use crate::settings::{MAX_PARALLEL_INSTALLS, MIN_PARALLEL_INSTALLS, Settings, SettingsStore, ShellFile, Theme};
 use crate::setup;
 use crate::sites::{self, Site};
+use crate::tool_sources::{self, ToolSources};
 use crate::updates::{self, UpdatePhase, UpdateStatus};
 pub use crate::language_tools::DeveloperTool;
+
+mod history;
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
@@ -53,11 +57,17 @@ pub struct Snapshot {
     pub notice: Option<String>,
     pub error: Option<String>,
     pub output_tasks: VecDeque<OutputTask>,
+    history: Option<history::Recorder>,
     pub runtime_details: Option<(RuntimeTarget, RuntimeDetails)>,
+    pub php_compatibility: BTreeMap<Extension, PhpCompatibility>,
     pub developer_tools: BTreeMap<String, String>,
+    pub mise_developer_tools: ToolSources,
+    pub npm_developer_tools: ToolSources,
+    npm_scan_revision: u64,
+    npm_scan_running: bool,
     pub terminal_report: Option<(Environment, String)>,
     pub current_java: CurrentJavaStatus,
-    pub service_report: Option<(String, ServiceReport)>,
+    service_report: Option<(String, ServiceReport)>,
     pub update: UpdateStatus,
     pub dismissed_update_version: Option<String>,
     pub site: Option<Site>,
@@ -203,6 +213,7 @@ pub struct OutputTask {
     pub id: u64,
     pub title: String,
     pub status: TaskStatus,
+    pub submitted_at: SystemTime,
     started: Option<Instant>,
     elapsed: Option<Duration>,
     pub lines: Arc<VecDeque<Arc<str>>>,
@@ -210,16 +221,19 @@ pub struct OutputTask {
     pub terminal_install: Option<TerminalInstall>,
     pub command_line_tools_required: bool,
     scope: Option<InstallScope>,
-    action: Action,
+    action: Option<Action>,
     refresh: Option<RefreshQuery>,
     // Completion order can differ from submission order, and refresh retries reuse the task ID.
     unread_failure: Option<u64>,
 }
 
 impl OutputTask {
+    const MAX_LINES: usize = 1200;
+
     fn new(id: u64, title: String, action: Action, scope: Option<InstallScope>, status: TaskStatus) -> Self {
         Self {
-            id, title, action, scope, status,
+            id, title, action: Some(action), scope, status,
+            submitted_at: SystemTime::now(),
             started: (status == TaskStatus::Running).then(Instant::now),
             elapsed: None,
             lines: Arc::default(),
@@ -235,13 +249,16 @@ impl OutputTask {
         self.started.map(|started| started.elapsed()).or(self.elapsed)
     }
 
+    pub fn archived(&self) -> bool {
+        self.action.is_none()
+    }
+
     fn finish(&mut self, status: TaskStatus) {
         self.elapsed = self.started.take().map(|started| started.elapsed());
         self.status = status;
     }
 
     fn append(&mut self, line: &str) {
-        const MAX_LINES: usize = 1200;
         const MAX_LINE_BYTES: usize = 8192;
         let line = if line.len() > MAX_LINE_BYTES {
             let mut end = MAX_LINE_BYTES;
@@ -253,7 +270,7 @@ impl OutputTask {
             Arc::from(line)
         };
         let lines = Arc::make_mut(&mut self.lines);
-        if lines.len() == MAX_LINES {
+        if lines.len() == Self::MAX_LINES {
             lines.pop_front();
             self.omitted_lines += 1;
         }
@@ -261,7 +278,7 @@ impl OutputTask {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskStatus {
     Queued,
     Running,
@@ -269,10 +286,11 @@ pub enum TaskStatus {
     Failed,
     RefreshFailed,
     Cancelled,
+    Unconfirmed,
 }
 
 impl TaskStatus {
-    fn active(self) -> bool {
+    pub fn active(self) -> bool {
         matches!(self, Self::Queued | Self::Running)
     }
 }
@@ -290,9 +308,9 @@ impl InstallScope {
     fn conflicts(self, other: Self) -> bool {
         use InstallScope::*;
         match (self, other) {
-            (Brew, NpmBrew) | (NpmBrew, Brew) | (NpmBrew, NpmMise) | (NpmMise, NpmBrew) => true,
-            (MiseSetup, Mise(_) | NpmMise) | (Mise(_) | NpmMise, MiseSetup) => true,
-            (Mise(Environment::Node), NpmMise) | (NpmMise, Mise(Environment::Node)) => true,
+            (NpmBrew | NpmMise, Brew | MiseSetup | Mise(Environment::Node) | NpmBrew | NpmMise)
+            | (Brew | MiseSetup | Mise(Environment::Node), NpmBrew | NpmMise) => true,
+            (MiseSetup, Mise(_)) | (Mise(_), MiseSetup) => true,
             _ => self == other,
         }
     }
@@ -377,6 +395,13 @@ pub enum RuntimeDetails {
 }
 
 #[derive(Clone)]
+pub enum PhpCompatibility {
+    Checking,
+    Available(Compatibility),
+    Unavailable,
+}
+
+#[derive(Clone)]
 pub enum TerminalInstall {
     Formula(String),
     DeveloperTool(DeveloperTool),
@@ -393,6 +418,12 @@ impl TerminalInstall {
 }
 
 impl Snapshot {
+    fn record_output(&self) {
+        if let Some(history) = &self.history {
+            history.changed();
+        }
+    }
+
     fn menu_snapshot(&self) -> MenuSnapshot {
         MenuSnapshot {
             busy: self.busy.clone(),
@@ -415,6 +446,16 @@ impl Snapshot {
 
     fn service(&self, formula: &str) -> Option<&Service> {
         self.services.iter().find(|service| service.formula == formula)
+    }
+
+    pub fn service_report_for(&self, formula: &str) -> Option<&ServiceReport> {
+        self.service_report.as_ref()
+            .filter(|(selected, _)| selected == formula)
+            .map(|(_, report)| report)
+    }
+
+    fn closes_service_report(&self, action: &Action) -> bool {
+        matches!(action, Action::DiagnoseService(formula) if self.service_report_for(formula).is_some())
     }
 
     fn finish_java_check(&mut self, id: u64, result: Result<Option<CurrentJava>, String>) {
@@ -473,7 +514,7 @@ impl Snapshot {
         if self.service_paths.as_ref().is_some_and(|(selected, _)| selected == formula) {
             self.service_paths = None;
         }
-        if self.service_report.as_ref().is_some_and(|(selected, _)| selected == formula) {
+        if self.service_report_for(formula).is_some() {
             self.service_report = None;
         }
     }
@@ -557,7 +598,7 @@ impl Snapshot {
             return None;
         }
         let running: Vec<_> = self.running_installs().collect();
-        Some(match self.install_wait(&task.action, task.scope?, &running) {
+        Some(match self.install_wait(task.action.as_ref()?, task.scope?, &running) {
             Some(InstallWait::Foreground) => "等待当前操作结束".into(),
             Some(InstallWait::Service(formula)) => format!("等待 {formula} 服务操作结束"),
             Some(InstallWait::Install(title)) => format!("等待「{title}」结束"),
@@ -602,6 +643,9 @@ impl Snapshot {
         if self.update.phase() == Some(UpdatePhase::Installing) {
             return false;
         }
+        if self.closes_service_report(action) {
+            return true;
+        }
         if self.brew_detection_failed
             && matches!(action.install_scope().or_else(|| action.foreground_scope(self)),
                 Some(InstallScope::Brew | InstallScope::NpmBrew))
@@ -612,7 +656,7 @@ impl Snapshot {
             return self.busy.is_none() && self.service(formula).is_some_and(|service| {
                 service.can_perform(*operation) && !self.running_installs().any(|task| {
                     task.scope.is_some_and(|scope| {
-                        task.action.install_conflicts_with_service(scope, service)
+                        task.action.as_ref().is_some_and(|action| action.install_conflicts_with_service(scope, service))
                     })
                 })
             });
@@ -659,9 +703,9 @@ pub enum Action {
     CreateSite { nginx: String, php: String, root: PathBuf, port: u16 },
     OpenSite,
     InspectRuntime(RuntimeTarget),
-    PhpExtension(String, Extension, ExtensionOperation),
+    PhpExtension(String, u32, Extension, ExtensionOperation),
     OpenPhpExtensionConfig(String, Extension),
-    NpmChange(ToolRuntime, String, bool),
+    NpmChange(ToolRuntime, Arc<NpmSelection>, String, bool),
     InstallRustComponent(ToolRuntime, RustComponent),
     InstallDeveloperTool(DeveloperTool),
     SetMiseGlobal(Environment, String, String),
@@ -684,13 +728,13 @@ impl Action {
         match self {
             Self::OpenHomebrewInstaller | Self::UpdateHomebrew | Self::OpenTerminalInstall(_) | Self::Install(_)
             | Self::ChangeBrew(..)
-            | Self::InstallDeveloperTool(_) | Self::PhpExtension(_, _, ExtensionOperation::Install(_)) => Some(InstallScope::Brew),
+            | Self::InstallDeveloperTool(_) | Self::PhpExtension(_, _, _, ExtensionOperation::Install(_)) => Some(InstallScope::Brew),
             Self::InstallMiseManager => Some(InstallScope::MiseSetup),
             Self::InstallMise(environment, _) | Self::UninstallMise(environment, ..) => {
                 Some(InstallScope::Mise(*environment))
             }
-            Self::NpmChange(ToolRuntime::Brew(_), _, _) => Some(InstallScope::NpmBrew),
-            Self::NpmChange(ToolRuntime::Mise { .. }, _, _) => Some(InstallScope::NpmMise),
+            Self::NpmChange(ToolRuntime::Brew(_), ..) => Some(InstallScope::NpmBrew),
+            Self::NpmChange(ToolRuntime::Mise { .. }, ..) => Some(InstallScope::NpmMise),
             Self::InstallRustComponent(ToolRuntime::Mise { .. }, _) => Some(InstallScope::Mise(Environment::Rust)),
             Self::InstallRustComponent(ToolRuntime::Brew(_), _) => Some(InstallScope::Brew),
             _ => None,
@@ -746,10 +790,10 @@ impl Action {
             }
             Self::ChangeBrew(formula, change) => Some(format!("{} {formula}", change.label())),
             Self::UninstallMise(_, name, version) => Some(format!("卸载 {name} {version}（Mise）")),
-            Self::PhpExtension(formula, extension, ExtensionOperation::Install(_)) => {
+            Self::PhpExtension(formula, _, extension, ExtensionOperation::Install(_)) => {
                 Some(format!("为 {formula} 安装 {}", extension.label()))
             }
-            Self::NpmChange(target, package, install) => {
+            Self::NpmChange(target, _, package, install) => {
                 let verb = if *install { "安装" } else { "卸载" };
                 Some(format!("{} · npm {verb} {package}", runtime_install_label(target)))
             }
@@ -787,11 +831,11 @@ impl Action {
             Self::CreateSite { .. } => "正在生成本地站点配置…".into(),
             Self::OpenSite => "正在打开站点配置…".into(),
             Self::InspectRuntime(_) => "正在读取工具和扩展…".into(),
-            Self::PhpExtension(_, extension, _) => format!("正在更新 {} 扩展…", extension.label()),
+            Self::PhpExtension(_, _, extension, _) => format!("正在更新 {} 扩展…", extension.label()),
             Self::OpenPhpExtensionConfig(_, extension) => {
                 format!("正在打开 {} 配置…", extension.label())
             }
-            Self::NpmChange(_, _, _)
+            Self::NpmChange(..)
             | Self::InstallRustComponent(_, _)
             | Self::InstallDeveloperTool(_) => format!("正在{}…", self.log_title().unwrap_or_default()),
             Self::SetMiseGlobal(..) => "正在更新 Mise 全局版本…".into(),
@@ -836,9 +880,10 @@ enum Request {
         result: Result<()>,
     },
     RunService(mpsc::Sender<Request>),
-    FinishService(Option<Service>, Result<()>),
+    FinishService(Option<Service>, Result<()>, Option<String>),
     RememberProject(PathBuf, u64),
     Catalog(u64, Brew, CatalogUpdate),
+    PhpCompatibility(Extension, Option<Compatibility>),
     QueueInstall(QueuedInstall),
     FinishInstall(Box<FinishedInstall>),
     Preference {
@@ -883,6 +928,9 @@ impl Controller {
             Brew::restore_catalog_for_display(path, &mut snapshot.formulae);
         }
         let state = Arc::new(Mutex::new(snapshot));
+        if let Ok(store) = SettingsStore::discover() {
+            history::start(&state, store.history_file());
+        }
         let (sender, receiver) = mpsc::channel();
         let worker_state = state.clone();
         let startup_sender = sender.clone();
@@ -892,6 +940,20 @@ impl Controller {
 
     pub fn snapshot(&self) -> Snapshot {
         self.state.lock().unwrap().clone()
+    }
+
+    pub fn flush_history(&self) {
+        let recorder = self.state.lock().unwrap().history.clone();
+        if let Some(recorder) = recorder {
+            recorder.flush(&self.state);
+        }
+    }
+
+    pub fn clear_finished_logs(&self, confirmed: &[u64]) {
+        let mut state = self.state.lock().unwrap();
+        state.output_tasks.retain(|task| task.status.active() || !confirmed.contains(&task.id));
+        state.generation += 1;
+        state.record_output();
     }
 
     pub fn menu_snapshot(&self) -> (u64, MenuSnapshot) {
@@ -962,6 +1024,10 @@ impl Controller {
             return;
         }
         state.generation += 1;
+        if state.closes_service_report(&action) {
+            state.service_report = None;
+            return;
+        }
         if matches!(&action, Action::CheckUpdate) {
             state.dismissed_update_version = None;
             state.update = UpdateStatus::Checking;
@@ -1017,6 +1083,7 @@ impl Controller {
                 title.push_str(&project.to_string_lossy());
             }
             state.output_tasks.push_back(OutputTask::new(id, title, action, None, TaskStatus::Running));
+            state.record_output();
             let mut defaults = Vec::new();
             if let Some(formula) = state.settings.defaults.get(environment.key()) {
                 defaults.push(format!("Homebrew 终端默认  {formula}"));
@@ -1049,6 +1116,7 @@ impl Controller {
             state.output_tasks.push_back(OutputTask::new(
                 id, title, action.clone(), Some(scope), TaskStatus::Queued,
             ));
+            state.record_output();
             let request = Request::QueueInstall(QueuedInstall {
                 id,
                 action,
@@ -1117,7 +1185,7 @@ impl Controller {
             return;
         };
         let task = &state.output_tasks[index];
-        let action = task.action.clone();
+        let Some(action) = task.action.clone() else { return };
         if task.status == TaskStatus::RefreshFailed {
             let Some(scope) = task.scope else {
                 return;
@@ -1130,6 +1198,7 @@ impl Controller {
             task.elapsed = None;
             task.unread_failure = None;
             task.append("已排队重新读取状态");
+            state.record_output();
             state.generation += 1;
             let job = QueuedInstall { id, scope, action, sender: self.sender.clone() };
             if self.sender.send(Request::QueueInstall(job)).is_err() {
@@ -1222,6 +1291,7 @@ fn run_worker(
 ) {
     let mut brew = None;
     let mut pending_catalog = startup_inventory(&state, &mut brew, startup_sender, &mut saved);
+    request_npm_sources(&state);
     let mut queued = VecDeque::new();
     let mut poll: Option<std::thread::JoinHandle<()>> = None;
     loop {
@@ -1250,6 +1320,7 @@ fn run_worker(
                 saved.update(&snapshot);
                 drop(snapshot);
                 saved.save();
+                request_npm_sources(&state);
                 pending_catalog = brew.as_ref().and_then(|source| {
                     request_catalog(sender, source.clone(), address, started, true)
                 });
@@ -1260,12 +1331,18 @@ fn run_worker(
                     &action, Action::SetProxy(_) | Action::SaveBrewPreferences(_)
                 );
                 let save_inventory = matches!(&action, Action::SetMiseGlobal(..));
+                let diagnosing = matches!(&action, Action::DiagnoseService(_));
+                let inspect_php = matches!(&action, Action::InspectRuntime(RuntimeTarget::Php(_))
+                    | Action::PhpExtension(_, _, _, ExtensionOperation::Uninstall));
                 let java_changed = matches!(&action, Action::SetMiseGlobal(Environment::Java, ..));
                 let tools_task = match &action {
                     Action::InstallCommandLineTools(id) => Some(*id),
                     _ => None,
                 };
                 let result = execute(action, &mut brew, &mut snapshot, &|_| {});
+                if inspect_php && result.is_ok() {
+                    request_php_compatibility(&mut snapshot, &sender);
+                }
                 if refresh_catalog && result.is_ok() {
                     pending_catalog = brew.as_ref().and_then(|source| {
                         request_catalog(sender, source.clone(), snapshot.settings.proxy.clone(), snapshot.generation, true)
@@ -1279,29 +1356,36 @@ fn run_worker(
                     snapshot.error = Some(format!("{error:#}"));
                 }
                 snapshot.busy = None;
-                let mut state = state.lock().unwrap();
-                snapshot.generation = state.generation + 1;
-                snapshot.pending_visibility = std::mem::take(&mut state.pending_visibility);
-                snapshot.pending_theme = state.pending_theme;
-                snapshot.pending_parallel_installs = state.pending_parallel_installs;
-                snapshot.output_tasks = std::mem::take(&mut state.output_tasks);
-                snapshot.terminal_report = state.terminal_report.clone();
+                let mut live = state.lock().unwrap();
+                snapshot.generation = live.generation + 1;
+                snapshot.pending_visibility = std::mem::take(&mut live.pending_visibility);
+                snapshot.pending_theme = live.pending_theme;
+                snapshot.pending_parallel_installs = live.pending_parallel_installs;
+                snapshot.output_tasks = std::mem::take(&mut live.output_tasks);
+                snapshot.terminal_report = live.terminal_report.clone();
+                // A report can be collapsed while another foreground command runs.
+                if !diagnosing && live.service_report.is_none() {
+                    snapshot.service_report = None;
+                }
+                snapshot.npm_developer_tools = std::mem::take(&mut live.npm_developer_tools);
+                snapshot.npm_scan_running = live.npm_scan_running;
                 snapshot.current_java = if java_changed && result.is_ok() {
                     CurrentJavaStatus::Idle
                 } else {
-                    state.current_java.clone()
+                    live.current_java.clone()
                 };
-                snapshot.update = state.update.clone();
-                snapshot.dismissed_update_version = state.dismissed_update_version.clone();
+                snapshot.update = live.update.clone();
+                snapshot.dismissed_update_version = live.dismissed_update_version.clone();
                 if let Some(id) = tools_task
                     && let Some(task) = snapshot.output_tasks.iter_mut().find(|task| task.id == id)
                 {
                     task.command_line_tools_required = false;
                 }
-                *state = snapshot;
-                drop(state);
+                *live = snapshot;
+                drop(live);
                 if save_inventory {
                     saved.save();
+                    request_npm_sources(&state);
                 }
             }
             Ok(Request::RunService(sender)) => {
@@ -1311,9 +1395,10 @@ fn run_worker(
                 };
                 let service_brew = brew.clone();
                 let started = std::thread::Builder::new().spawn(move || {
-                    let (service, result) = operate_service(&service, operation, service_brew.as_ref(), &snapshot)
+                    let mut notice = None;
+                    let (service, result) = operate_service(&service, operation, service_brew.as_ref(), &snapshot, &mut notice)
                         .unwrap_or_else(|error| (None, Err(error)));
-                    let _ = sender.send(Request::FinishService(service, result));
+                    let _ = sender.send(Request::FinishService(service, result, notice));
                 });
                 if let Err(error) = started {
                     state.lock().unwrap().finish_service_operation(Err(anyhow::anyhow!(
@@ -1321,7 +1406,7 @@ fn run_worker(
                     )));
                 }
             }
-            Ok(Request::FinishService(service, result)) => {
+            Ok(Request::FinishService(service, result, notice)) => {
                 let mut snapshot = state.lock().unwrap();
                 if let Some(service) = service {
                     if let Some(current) = snapshot.services.iter_mut().find(|current| {
@@ -1332,7 +1417,12 @@ fn run_worker(
                         snapshot.services.push(service);
                     }
                 }
+                let succeeded = result.is_ok();
                 snapshot.finish_service_operation(result);
+                if succeeded && let (Some(message), Some(detail)) = (&mut snapshot.notice, notice) {
+                    message.push('。');
+                    message.push_str(&detail);
+                }
             }
             Ok(Request::Catalog(revision, source, update)) => {
                 if pending_catalog != Some(revision) {
@@ -1351,6 +1441,14 @@ fn run_worker(
                     snapshot.generation += 1;
                 }
             }
+            Ok(Request::PhpCompatibility(extension, result)) => {
+                let mut snapshot = state.lock().unwrap();
+                snapshot.php_compatibility.insert(extension, match result {
+                    Some(info) => PhpCompatibility::Available(info),
+                    None => PhpCompatibility::Unavailable,
+                });
+                snapshot.generation += 1;
+            }
             Ok(Request::QueueInstall(job)) => queued.push_back(job),
             Ok(Request::RememberProject(directory, id)) => {
                 match SettingsStore::discover().and_then(|store| store.remember_project(directory)) {
@@ -1363,9 +1461,14 @@ fn run_worker(
                 }
             }
             Ok(Request::FinishInstall(job)) => {
-                if finish_install(&state, &mut brew, *job) {
+                let npm_changed = matches!(job.action, Action::NpmChange(..));
+                let inventory_changed = finish_install(&state, &mut brew, *job);
+                if inventory_changed {
                     saved.update(&state.lock().unwrap());
                     saved.save();
+                }
+                if npm_changed || inventory_changed {
+                    request_npm_sources(&state);
                 }
             }
             Ok(Request::Preference {
@@ -1500,6 +1603,73 @@ fn request_catalog(
     }).ok().map(|_| revision)
 }
 
+// Coalesce refreshes during installations. A slow prefix query must not replace
+// newer results or hold up the foreground worker.
+fn request_npm_sources(state: &Arc<Mutex<Snapshot>>) {
+    let mut snapshot = state.lock().unwrap();
+    snapshot.npm_scan_revision += 1;
+    if snapshot.npm_scan_running {
+        return;
+    }
+    let worker = state.clone();
+    snapshot.npm_scan_running = std::thread::Builder::new().spawn(move || loop {
+        let (revision, mise, tools, formulae) = {
+            let state = worker.lock().unwrap();
+            let tools: Vec<_> = state.mise_tools.iter()
+                .filter(|tool| tool.environment == Environment::Node).cloned().collect();
+            let formulae: Vec<_> = state.formulae.iter()
+                .filter(|formula| formula.environment == Environment::Node && !formula.installed_versions.is_empty())
+                .cloned().collect();
+            (state.npm_scan_revision, state.mise.clone(), tools, formulae)
+        };
+        let sources = tool_sources::detect(mise.as_ref(), &tools, &formulae);
+        let mut state = worker.lock().unwrap();
+        if state.npm_scan_revision == revision {
+            state.npm_developer_tools = sources;
+            state.npm_scan_running = false;
+            state.generation += 1;
+            break;
+        }
+    }).is_ok();
+}
+
+// Packagist data describes all PHP versions. Reuse in-flight queries when the
+// user switches formulae, and publish each result without delaying local inspection.
+fn request_php_compatibility(snapshot: &mut Snapshot, sender: &mpsc::Sender<Request>) {
+    let Some((_, RuntimeDetails::Php(entries))) = &snapshot.runtime_details else { return };
+    let pending: Vec<_> = entries.iter().filter_map(|entry| {
+        let extension = entry.extension;
+        if entry.management_warning.is_some()
+            || !matches!(entry.state, php_extensions::ExtensionState::Missing | php_extensions::ExtensionState::Broken)
+            || matches!(snapshot.php_compatibility.get(&extension), Some(PhpCompatibility::Checking))
+        {
+            return None;
+        }
+        Some((extension, extension.package()?))
+    }).collect();
+    for group in pending.chunks(pending.len().div_ceil(3).max(1)) {
+        let sender = sender.clone();
+        let address = snapshot.settings.proxy.clone();
+        let packages = group.to_vec();
+        let started = std::thread::Builder::new().spawn(move || {
+            let proxy = (!address.is_empty()).then_some(address.as_str());
+            for (extension, package) in packages {
+                let result = php_compatibility::fetch(package, proxy);
+                if sender.send(Request::PhpCompatibility(extension, result)).is_err() {
+                    break;
+                }
+            }
+        });
+        for &(extension, _) in group {
+            snapshot.php_compatibility.insert(extension, if started.is_ok() {
+                PhpCompatibility::Checking
+            } else {
+                PhpCompatibility::Unavailable
+            });
+        }
+    }
+}
+
 fn runnable_install(
     queued: &VecDeque<QueuedInstall>,
     snapshot: &Snapshot,
@@ -1529,6 +1699,7 @@ fn start_installs(
         task.status = TaskStatus::Running;
         task.started = Some(Instant::now());
         let refresh = task.refresh.clone();
+        current.record_output();
         if matches!(&action, Action::UpdateHomebrew) {
             *pending_catalog = None;
         }
@@ -1680,6 +1851,7 @@ fn finish_install(state: &Mutex<Snapshot>, brew: &mut Option<Brew>, job: Finishe
             inventory_changed = result.is_ok();
             if inventory_changed {
                 state.mise_tools = snapshot.mise_tools.clone();
+                state.mise_developer_tools = snapshot.mise_developer_tools.clone();
                 replace_services(state, snapshot.services.iter().filter(|service| {
                     service.backend == ServiceBackend::MiseLaunchd
                 }).cloned().collect(), ServiceBackend::MiseLaunchd);
@@ -1690,6 +1862,7 @@ fn finish_install(state: &Mutex<Snapshot>, brew: &mut Option<Brew>, job: Finishe
             if result.is_ok() =>
         {
             state.mise_inventory_errors.remove(environment);
+            state.mise_developer_tools = snapshot.mise_developer_tools.clone();
             state.mise_tools.retain(|tool| tool.environment != *environment);
             state.mise_tools.extend(snapshot.mise_tools.iter().filter(|tool| {
                 tool.environment == *environment
@@ -1717,10 +1890,10 @@ fn finish_install(state: &Mutex<Snapshot>, brew: &mut Option<Brew>, job: Finishe
             replace_services_matching(state, services, belongs);
             inventory_changed = true;
         }
-        Action::PhpExtension(formula, _, _) if !refresh_failed => merge_runtime_details(
+        Action::PhpExtension(formula, ..) if !refresh_failed => merge_runtime_details(
             state, &snapshot, RuntimeTarget::Php(formula.clone()),
         ),
-        Action::NpmChange(target, _, _) if !refresh_failed => merge_runtime_details(
+        Action::NpmChange(target, ..) if !refresh_failed => merge_runtime_details(
             state, &snapshot, RuntimeTarget::Npm(target.clone()),
         ),
         Action::InstallRustComponent(target, _) if !refresh_failed => merge_runtime_details(
@@ -1786,6 +1959,7 @@ fn append_task_line(state: &Mutex<Snapshot>, id: u64, line: &str) {
     let mut state = state.lock().unwrap();
     if let Some(task) = state.output_tasks.iter_mut().find(|task| task.id == id) {
         task.append(line);
+        state.record_output();
         state.generation += 1;
     }
 }
@@ -1811,15 +1985,15 @@ fn task_failed(task: &mut OutputTask, error: String, generation: u64) {
 }
 
 fn prune_task_history(state: &mut Snapshot, latest: u64) {
-    const KEEP_FINISHED: usize = 12;
     let completed = state.output_tasks.iter().filter(|task| !task.status.active()).count();
-    if completed > KEEP_FINISHED
+    if completed > history::KEEP_FINISHED
         && let Some(index) = state.output_tasks.iter().position(|task| {
             task.id != latest && !task.status.active()
         })
     {
         state.output_tasks.remove(index);
     }
+    state.record_output();
 }
 
 fn merge_install_services(state: &mut Snapshot, mut services: Vec<Service>, started: u64) {
@@ -2002,7 +2176,7 @@ fn execute(
                     let brew = brew.as_ref().context("请先刷新以检测 Homebrew")?;
                     let paths = brew_service_paths(brew, snapshot, &formula)?;
                     if snapshot.settings.managed_services.contains(&formula) {
-                        (paths, Some(managed_instance(&formula)?.root().to_owned()), None)
+                        (paths, Some(selected_instance(brew, snapshot, &formula)?.root().to_owned()), None)
                     } else {
                         (paths, None, brew.service_plist(&formula).ok())
                     }
@@ -2038,12 +2212,40 @@ fn execute(
             config::open(&site.config)?;
         }
         Action::InspectRuntime(target) => inspect_runtime(brew.as_ref(), snapshot, target)?,
-        Action::PhpExtension(formula, extension, operation) => {
+        Action::PhpExtension(formula, version_id, extension, mut operation) => {
             let brew = brew.as_ref().context("请先检测 Homebrew")?;
-            let previous_config = php_extension_config(snapshot, &formula, extension).map(Path::to_owned);
+            let previous = php_extension_info(snapshot, &formula, extension);
+            let previous_config = previous.and_then(|entry| entry.config.clone());
+            let uninstall = matches!(operation, ExtensionOperation::Uninstall);
+            let inactive_removal = uninstall && previous.is_some_and(|entry| !entry.loaded);
+            if let ExtensionOperation::Install(requested) = &mut operation {
+                let compatibility = match snapshot.php_compatibility.get(&extension) {
+                    Some(PhpCompatibility::Available(info)) => Some(info.clone()),
+                    Some(PhpCompatibility::Unavailable) => None,
+                    _ => extension.package()
+                        .and_then(|package| php_compatibility::fetch(package, proxy(&snapshot.settings))),
+                };
+                if let Some(reason) = php_compatibility::installation_block(
+                    extension, version_id, requested.as_deref(), compatibility.as_ref(),
+                ) {
+                    anyhow::bail!("{reason}");
+                }
+                if let Some(info) = compatibility {
+                    if let Some(warning) = info.warning(version_id, requested.as_deref()) {
+                        log(&format!("{} · {warning}，将由 PIE 检查实际安装要求", extension.label()));
+                    } else if requested.is_none() && let Some(version) = info.preferred_version(version_id) {
+                        log(&format!("选择兼容版本 {} {version}", extension.label()));
+                        *requested = Some(version.to_owned());
+                    }
+                } else {
+                    log("未能读取 Packagist 版本要求，继续由 PIE 解析版本");
+                }
+            }
             let result = php_extensions::apply(
                 brew,
                 &formula,
+                &php_install_paths(brew, snapshot),
+                version_id,
                 extension,
                 operation,
                 proxy(&snapshot.settings),
@@ -2057,41 +2259,41 @@ fn execute(
             result?;
             snapshot.notice = Some(format!("已更新 {} 扩展", extension.label()));
             inspection.context(RefreshQuery::Runtime(RuntimeTarget::Php(formula.clone())))?;
-            let config = php_extension_config(snapshot, &formula, extension).or(previous_config.as_deref());
+            let current_config = php_extension_info(snapshot, &formula, extension)
+                .and_then(|entry| entry.config.as_deref());
+            let config = current_config.or(previous_config.as_deref());
             let fpm_running = snapshot.services.iter().any(|service| {
                 service.formula == formula && service.running
             });
-            let suffix = if fpm_running && let Some(config) = config {
-                let ini = if snapshot.settings.managed_services.contains(&formula) {
-                    managed_instance(&formula).ok().map(|instance| instance.root().join("php.ini"))
-                } else {
-                    None
-                };
-                match php_extensions::fpm_uses_config(brew, &formula, config, ini.as_deref()) {
+            let suffix = if fpm_running && !inactive_removal && let Some(config) = config {
+                match fpm_affected(brew, snapshot, &formula, version_id, config) {
                     Ok(true) => "。重启 PHP-FPM 后生效",
                     Ok(false) => "",
-                    Err(_) => "。若 PHP-FPM 使用此配置，请重启服务",
+                    Err(_) => "。未能确认 PHP-FPM 是否使用此配置",
                 }
             } else {
                 ""
             };
-            snapshot.notice = Some(format!("已更新 {} 扩展{suffix}", extension.label()));
+            let retained = if uninstall && current_config.is_some() { "，已保留自定义配置" } else { "" };
+            snapshot.notice = Some(format!("已更新 {} 扩展{retained}{suffix}", extension.label()));
         }
         Action::OpenPhpExtensionConfig(formula, extension) => {
             let brew = brew.as_ref().context("请先检测 Homebrew")?;
-            let path = php_extensions::inspect(brew, &formula)?
+            let path = php_extensions::inspect(brew, &formula, &php_install_paths(brew, snapshot))?
                 .into_iter()
                 .find(|entry| entry.extension == extension)
                 .and_then(|entry| entry.config)
                 .context("找不到此扩展的配置文件")?;
             config::open(&path)?;
         }
-        Action::NpmChange(target, package, install) => {
+        Action::NpmChange(target, selection, package, install) => {
             let result = language_tools::npm_change(
                 brew.as_ref(),
                 snapshot.mise.as_ref(),
                 &snapshot.mise_tools,
+                &snapshot.formulae,
                 &target,
+                &selection,
                 &package,
                 install,
                 proxy(&snapshot.settings),
@@ -2159,9 +2361,12 @@ fn execute(
             let path = if !matches!(kind, ConfigKind::PhpIni)
                 && snapshot.settings.managed_services.contains(&formula)
             {
-                let instance = managed_instance(&formula)?;
+                let instance = selected_instance(brew, snapshot, &formula)?;
+                if Environment::from_formula(&formula) == Some(Environment::Php) {
+                    prepare_php_config(brew, snapshot, &formula, &instance)?;
+                }
                 match kind {
-                    ConfigKind::FpmIni => instance.prepare_php_ini(&brew.opt_path(&formula)?)?,
+                    ConfigKind::FpmIni => instance.root().join("php.ini"),
                     _ => instance.config(),
                 }
             } else {
@@ -2192,14 +2397,26 @@ fn execute(
             brew.prepare_instance(&formula, enabled.then_some(&instance))?;
             snapshot.settings = store.set_service_managed(&formula, enabled)?;
             snapshot.invalidate_paths(&formula);
-            snapshot.notice = Some(if enabled {
+            let mut notice = if enabled {
                 format!("{formula} 启动时将使用独立实例的配置和目录")
             } else {
                 format!("{formula} 已恢复使用 Homebrew 配置，独立实例的文件已保留")
-            });
+            };
+            if enabled && formula == "php"
+                && let Ok(current) = brew.managed_instance(&store.service_directory(), &formula, false)
+                && let Some(old) = current.legacy_php_directory()
+            {
+                notice.push_str(&format!("。旧配置保留在 {}", old.display()));
+            }
+            snapshot.notice = Some(notice);
         }
         Action::OpenInstance(formula) => {
-            config::open_directory(managed_instance(&formula)?.root())?;
+            let brew = brew.as_ref().context("请先刷新以检测 Homebrew")?;
+            let instance = selected_instance(brew, snapshot, &formula)?;
+            if formula == "php" {
+                prepare_php_config(brew, snapshot, &formula, &instance)?;
+            }
+            config::open_directory(instance.root())?;
         }
         Action::OpenCredentials(formula) => {
             let path = managed_instance(&formula)?
@@ -2239,6 +2456,7 @@ fn operate_service(
     action: ServiceAction,
     brew: Option<&Brew>,
     snapshot: &Snapshot,
+    notice: &mut Option<String>,
 ) -> Result<(Option<Service>, Result<()>)> {
     let formula = &service.formula;
     match service.backend {
@@ -2259,7 +2477,7 @@ fn operate_service(
             let instance = snapshot.settings.managed_services.contains(formula)
                 .then(|| managed_instance(formula)).transpose()?;
             // A failed restart may already have stopped the service.
-            Ok(match brew.service_action(formula, action, instance.as_ref()) {
+            Ok(match brew.service_action_with_notice(formula, action, instance.as_ref(), notice) {
                 Ok(current) => (Some(current), Ok(())),
                 Err(error) => (brew.service(formula).ok(), Err(error)),
             })
@@ -2303,11 +2521,11 @@ fn change_brew_package(
     refreshed.context(RefreshQuery::BrewInventory)
 }
 
-fn php_extension_config<'a>(
+fn php_extension_info<'a>(
     snapshot: &'a Snapshot,
     formula: &str,
     extension: Extension,
-) -> Option<&'a Path> {
+) -> Option<&'a ExtensionInfo> {
     let (target, details) = snapshot.runtime_details.as_ref()?;
     if !matches!(target, RuntimeTarget::Php(selected) if selected == formula) {
         return None;
@@ -2315,24 +2533,30 @@ fn php_extension_config<'a>(
     let RuntimeDetails::Php(entries) = details else {
         return None;
     };
-    entries
-        .iter()
-        .find(|entry| entry.extension == extension)?
-        .config
-        .as_deref()
+    entries.iter().find(|entry| entry.extension == extension)
+}
+
+fn php_install_paths(brew: &Brew, snapshot: &Snapshot) -> Vec<PathBuf> {
+    snapshot.formulae.iter()
+        .filter(|entry| entry.environment == Environment::Php && !entry.installed_versions.is_empty())
+        .filter_map(|entry| entry.install_path.clone()
+            .filter(|path| path.is_absolute() && path.is_dir())
+            .or_else(|| brew.opt_path(&entry.name).ok()))
+        .collect()
 }
 
 fn inspect_runtime(brew: Option<&Brew>, snapshot: &mut Snapshot, target: RuntimeTarget) -> Result<()> {
     snapshot.runtime_details = None;
     let details = match &target {
-        RuntimeTarget::Php(formula) => RuntimeDetails::Php(php_extensions::inspect(
-            brew.context("请先检测 Homebrew")?,
-            formula,
-        )?),
+        RuntimeTarget::Php(formula) => {
+            let brew = brew.context("请先检测 Homebrew")?;
+            RuntimeDetails::Php(php_extensions::inspect(brew, formula, &php_install_paths(brew, snapshot))?)
+        }
         RuntimeTarget::Npm(tool) => RuntimeDetails::Npm(language_tools::npm_info(
             brew,
             snapshot.mise.as_ref(),
             &snapshot.mise_tools,
+            &snapshot.formulae,
             tool,
         )?),
         RuntimeTarget::Rust(tool) => RuntimeDetails::Rust(language_tools::rust_components(
@@ -2350,13 +2574,44 @@ fn managed_instance(formula: &str) -> Result<Instance> {
     Instance::new(&SettingsStore::discover()?.service_directory(), formula)
 }
 
+fn selected_instance(brew: &Brew, snapshot: &Snapshot, formula: &str) -> Result<Instance> {
+    let loaded = snapshot.service(formula).is_some_and(|service| service.loaded || service.running);
+    brew.managed_instance(&SettingsStore::discover()?.service_directory(), formula, loaded)
+}
+
+fn fpm_affected(brew: &Brew, snapshot: &Snapshot, formula: &str, version: u32, config: &Path) -> Result<bool> {
+    let ini = if snapshot.settings.managed_services.contains(formula) {
+        let instance = selected_instance(brew, snapshot, formula)?;
+        if formula == "php" && !instance.root().ends_with("php")
+            && !instance.root().ends_with(format!("{}.{}", version / 10000, version / 100 % 100))
+        {
+            return Ok(false);
+        }
+        Some(instance.root().join("php.ini"))
+    } else {
+        None
+    };
+    php_extensions::fpm_uses_config(brew, formula, config, ini.as_deref())
+}
+
+fn prepare_php_config(brew: &Brew, snapshot: &mut Snapshot, formula: &str, instance: &Instance) -> Result<()> {
+    // Never seed a running job's old directory from a newly upgraded PHP.
+    if !snapshot.service(formula).is_some_and(|service| service.loaded || service.running) {
+        instance.prepare(&brew.opt_path(formula)?)?;
+    }
+    if let Some(old) = instance.legacy_php_directory() {
+        snapshot.notice = Some(format!("旧版 PHP-FPM 配置保留在 {}，请按需查看", old.display()));
+    }
+    Ok(())
+}
+
 fn brew_service_paths(brew: &Brew, snapshot: &Snapshot, formula: &str) -> Result<ServicePaths> {
     let opt = snapshot.formulae.iter().find(|entry| entry.name == formula)
         .and_then(|entry| entry.install_path.as_ref())
         .filter(|path| path.is_absolute() && path.is_dir())
         .map_or_else(|| brew.opt_path(formula), |path| Ok(path.clone()))?;
     if snapshot.settings.managed_services.contains(formula) {
-        Ok(managed_instance(formula)?.paths(&opt))
+        Ok(selected_instance(brew, snapshot, formula)?.paths(&opt))
     } else {
         brew.service_paths_at(formula, &opt)
     }
@@ -2451,6 +2706,7 @@ fn merge_inventory(live: &mut Snapshot, detected: &Snapshot, backend: ServiceBac
                 return;
             }
             live.mise_tools = detected.mise_tools.clone();
+            live.mise_developer_tools = detected.mise_developer_tools.clone();
         }
         ServiceBackend::Homebrew => {
             live.brew_path = detected.brew_path.clone();
@@ -2524,12 +2780,12 @@ fn refresh_brew_catalog(brew: &Brew, snapshot: &mut Snapshot, force: bool) {
 }
 
 fn refresh_mise(snapshot: &mut Snapshot) -> Result<()> {
-    let result = snapshot.mise.as_ref().map(Mise::installed).transpose();
+    let result = snapshot.mise.as_ref().map(Mise::installed_with_sources).transpose();
     snapshot.mise_inventory_errors.clear();
     if let Err(error) = &result {
         snapshot.mark_mise_inventory_stale(format!("{error:#}"));
     }
-    snapshot.mise_tools = result?.unwrap_or_default();
+    (snapshot.mise_tools, snapshot.mise_developer_tools) = result?.unwrap_or_default();
     let services = elasticsearch_services(&snapshot.mise_tools);
     replace_services(snapshot, services, ServiceBackend::MiseLaunchd);
     Ok(())
@@ -2569,6 +2825,18 @@ fn elasticsearch_instance(tools: &[MiseTool], formula: &str) -> Result<Elasticse
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npm_changes_exclude_other_node_writes_in_both_directions() {
+        use InstallScope::*;
+        for npm in [NpmBrew, NpmMise] {
+            for change in [Brew, MiseSetup, Mise(Environment::Node), NpmBrew, NpmMise] {
+                assert!(npm.conflicts(change));
+                assert!(change.conflicts(npm));
+            }
+            assert!(!npm.conflicts(Mise(Environment::Python)));
+        }
+    }
 
     #[test]
     fn inventory_results_merge_in_either_order_without_replacing_other_state() {
@@ -2822,6 +3090,34 @@ mod tests {
         snapshot.finish_service_operation(Ok(()));
         assert_eq!(runnable_install(&queued, &snapshot), Some(0));
         Ok(())
+    }
+
+    #[test]
+    fn service_reports_collapse_locally_and_reopen_with_fresh_diagnostics() {
+        for formula in ["php@8.4", "mysql", "redis", "elasticsearch@8.17.0"] {
+            let snapshot = Snapshot {
+                service_report: Some((formula.into(), ServiceReport {
+                    details: "log".into(),
+                    connection: None,
+                })),
+                busy: Some("other operation".into()),
+                ..Snapshot::default()
+            };
+            let (sender, receiver) = mpsc::channel();
+            let controller = Controller { state: Arc::new(Mutex::new(snapshot)), sender };
+            assert!(!controller.snapshot().action_available(&Action::DiagnoseService("nginx".into())));
+            controller.submit(Action::DiagnoseService(formula.into()));
+            let closed = controller.snapshot();
+            assert!(closed.service_report.is_none());
+            assert_eq!(closed.busy.as_deref(), Some("other operation"));
+            assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+            controller.state.lock().unwrap().busy = None;
+            controller.submit(Action::DiagnoseService(formula.into()));
+            assert!(matches!(receiver.try_recv(),
+                Ok(Request::Action(Action::DiagnoseService(name), _)) if name == formula
+            ));
+        }
     }
 
     #[test]

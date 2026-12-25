@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
     Bounds, ClipboardItem, Context, Corner, DispatchPhase, Div, FocusHandle, FontWeight, KeyDownEvent,
@@ -20,16 +20,20 @@ use crate::brew_preferences::BrewPreferences;
 use crate::command::shell_quote;
 use crate::config::{ConfigKind, ServicePaths};
 use crate::controller::{
-    Action, Controller, CurrentJavaStatus, DeveloperTool, Preference, RuntimeDetails, RuntimeTarget,
-    Snapshot, TaskStatus,
+    Action, Controller, CurrentJavaStatus, DeveloperTool, PhpCompatibility, Preference, RuntimeDetails,
+    RuntimeTarget, Snapshot, TaskStatus,
 };
 use crate::language_tools::{NpmInfo, RustComponent, RustComponents, ToolRuntime};
 use crate::login::LoginStatus;
+use crate::php_compatibility;
 use crate::php_extensions::{ExtensionInfo, ExtensionState, Operation as ExtensionOperation};
-use crate::runtimes::{Mise, MiseTool};
+use crate::runtimes::{Mise, MiseCatalogData, MiseTool};
 use crate::settings::{MAX_PARALLEL_INSTALLS, MIN_PARALLEL_INSTALLS, SettingsStore, ShellFile, Theme};
 use crate::setup;
 use crate::updates::{self, UpdatePhase, UpdateStatus};
+
+mod log_selection;
+use log_selection::{Selection as LogSelection, VisibleRows};
 
 const INPUT_HEIGHT: Pixels = px(35.);
 const RECENT_PROJECTS: SharedString = SharedString::new_static("recent-projects");
@@ -96,6 +100,7 @@ struct Palette {
     accent_text: Rgba,
     accent_soft: Rgba,
     success: Rgba,
+    warning: Rgba,
     danger: Rgba,
 }
 
@@ -128,6 +133,7 @@ impl Palette {
                 accent_text: rgb(0x18243b),
                 accent_soft: rgb(0x28344c),
                 success: rgb(0x70d3ac),
+                warning: rgb(0xf3ca70),
                 danger: rgb(0xff9ca9),
             }
         } else {
@@ -150,6 +156,7 @@ impl Palette {
                 accent_text: rgb(0xffffff),
                 accent_soft: rgb(0xdbe4f3),
                 success: rgb(0x167657),
+                warning: rgb(0x825a00),
                 danger: rgb(0xa83450),
             }
         }
@@ -166,7 +173,7 @@ enum ButtonStyle {
 
 enum MiseCatalog {
     Loading,
-    Ready(Vec<String>),
+    Ready(MiseCatalogData),
     Failed(String),
 }
 
@@ -194,6 +201,8 @@ pub struct Ui {
     log_open: bool,
     log_selected: Option<u64>,
     log_follow: bool,
+    log_focus: FocusHandle,
+    log_selection: Option<LogSelection>,
     log_scroll: UniformListScrollHandle,
     log_tabs_scroll: ScrollHandle,
     terminal_report_collapsed: bool,
@@ -260,6 +269,8 @@ impl Ui {
             log_open: false,
             log_selected: snapshot.output_tasks.back().map(|task| task.id),
             log_follow: true,
+            log_focus: cx.focus_handle().tab_stop(true),
+            log_selection: None,
             log_scroll: UniformListScrollHandle::new(),
             log_tabs_scroll: ScrollHandle::new(),
             terminal_report_collapsed: false,
@@ -329,7 +340,16 @@ impl Ui {
         {
             self.navigate(first_page(&snapshot));
         }
+        if snapshot.mise_version != self.snapshot.mise_version
+            || snapshot.mise.as_ref().map(Mise::path) != self.snapshot.mise.as_ref().map(Mise::path)
+        {
+            self.mise_catalogs.clear();
+            self.mise_list_open = false;
+        }
         self.snapshot = snapshot;
+        if self.snapshot.output_tasks.is_empty() {
+            self.log_open = false;
+        }
         if self.log_selected.is_none_or(|id| !self.snapshot.output_tasks.iter().any(|task| task.id == id)) {
             self.select_install_log(self.snapshot.output_tasks.back().map(|task| task.id));
         }
@@ -342,6 +362,7 @@ impl Ui {
                 self.controller.acknowledge_failure(previous, self.snapshot.generation);
             }
             self.log_selected = id;
+            self.log_selection = None;
             self.log_follow = true;
             self.log_scroll = UniformListScrollHandle::new();
         }
@@ -466,7 +487,27 @@ impl Ui {
         let enabled = enabled && self.snapshot.action_available(&action);
         let element = button(id, label, style, enabled, colors);
         if enabled {
-            element.on_click(cx.listener(move |view, _, _, cx| view.submit(action.clone(), cx)))
+            element.on_click(cx.listener(move |view, _, window, cx| {
+                if let Action::NpmChange(_, selection, package, install) = &action
+                    && let Some(warning) = &selection.warning
+                {
+                    let verb = if *install { "安装" } else { "卸载" };
+                    let title = format!("在 Node.js {} 的全局目录{verb} {package}？", selection.node_version);
+                    let detail = format!("{warning}。\n\n{}", selection.prefix.display());
+                    let answer = window.prompt(
+                        PromptLevel::Warning, &title, Some(&detail),
+                        &[PromptButton::cancel("取消"), PromptButton::ok(verb)], cx,
+                    );
+                    let action = action.clone();
+                    cx.spawn(async move |view, cx| {
+                        if matches!(answer.await, Ok(1)) {
+                            let _ = view.update(cx, |view, cx| view.submit(action, cx));
+                        }
+                    }).detach();
+                } else {
+                    view.submit(action.clone(), cx);
+                }
+            }))
         } else {
             element
         }
@@ -757,7 +798,7 @@ impl Ui {
                                 .px_2()
                                 .when(collapsed, |button| button.size(px(34.)).mx_auto().px_0())
                                 .tooltip(move |_, cx| {
-                                    cx.new(|_| SidebarTooltip("打开 GitHub 仓库", colors))
+                                    cx.new(|_| SidebarTooltip("打开 GitHub 仓库".into(), colors))
                                         .into()
                                 })
                                 .on_click(|_, _, cx| cx.open_url(updates::REPOSITORY)),
@@ -812,7 +853,7 @@ impl Ui {
                     .cursor_pointer()
                     .block_mouse_except_scroll()
                     .tooltip(move |_, cx| {
-                        cx.new(|_| SidebarTooltip(hint, colors))
+                        cx.new(|_| SidebarTooltip(hint.into(), colors))
                             .into()
                     })
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -1010,7 +1051,7 @@ impl Ui {
             }));
         if collapsed {
             item.mx_auto()
-                .tooltip(move |_, cx| cx.new(|_| SidebarTooltip(page.title(), colors)).into())
+                .tooltip(move |_, cx| cx.new(|_| SidebarTooltip(page.title().into(), colors)).into())
         } else {
             item.flex()
                 .h(px(35.))
@@ -1107,7 +1148,7 @@ impl Ui {
                     .map(|text| (text.clone(), colors.success))
             })
             .or_else(|| {
-                self.snapshot.output_tasks.back().filter(|_| failure.is_none()).map(|task| {
+                self.snapshot.output_tasks.back().filter(|task| !task.archived() && failure.is_none()).map(|task| {
                     let (label, color) = task_status(task.status, colors);
                     (format!("{} · {label}", task.title), color)
                 })
@@ -1141,7 +1182,7 @@ impl Ui {
             .items_center()
             .gap_2()
             .px_7()
-            .when(has_status || failure.is_some(), |bar| bar.bg(colors.surface))
+            .when(has_status || has_output, |bar| bar.bg(colors.surface))
             .children(failure.map(|task| {
                 let id = task.id;
                 let (label, _) = task_status(task.status, colors);
@@ -1154,9 +1195,17 @@ impl Ui {
                     .on_click(cx.listener(move |view, _, _, cx| view.view_task_log(id, cx)))
             }))
             .when(has_status, |bar| bar.child(status_area))
-            .when(phase.is_some() && has_output && failure.is_none(), |bar| bar.child(
-                button("open-task-output", "任务日志", ButtonStyle::Plain, true, colors)
-                    .on_click(cx.listener(|view, _, _, cx| view.open_task_output(cx))),
+            .when(!has_status && failure.is_none(), |bar| bar.child(div().flex_1()))
+            .when(has_output, |bar| bar.child(
+                button("open-task-output", &format!("最近日志 · {}", self.snapshot.output_tasks.len()),
+                    if self.log_open { ButtonStyle::Selected } else { ButtonStyle::Plain }, true, colors)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if view.log_open {
+                            view.close_task_output(cx);
+                        } else {
+                            view.open_task_output(cx);
+                        }
+                    })),
             ))
             .children(self.snapshot.error.as_ref().map(|error| {
                 copy_button("copy-error", "复制详情", error.clone(), colors, cx)
@@ -1172,8 +1221,37 @@ impl Ui {
         }
     }
 
+    fn close_task_output(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.log_selected {
+            self.controller.acknowledge_failure(id, self.snapshot.generation);
+        }
+        self.log_open = false;
+        self.log_selection = None;
+        self.sync(cx);
+        cx.notify();
+    }
+
+    fn clear_task_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let finished: Vec<_> = self.snapshot.output_tasks.iter()
+            .filter(|task| !task.status.active()).map(|task| task.id).collect();
+        let answer = window.prompt(
+            PromptLevel::Warning, "清空已结束的任务日志？",
+            Some("将删除本机保存的历史日志和本次已结束的任务日志。正在执行和排队的任务会保留。"),
+            &[PromptButton::cancel("取消"), PromptButton::ok("清空")], cx,
+        );
+        cx.spawn(async move |view, cx| {
+            if matches!(answer.await, Ok(1)) {
+                let _ = view.update(cx, |view, cx| {
+                    view.controller.clear_finished_logs(&finished);
+                    view.sync(cx);
+                });
+            }
+        }).detach();
+    }
+
     fn view_task_log(&mut self, id: u64, cx: &mut Context<Self>) {
         self.select_install_log(Some(id));
+        self.log_selection = None;
         self.log_open = true;
         if self.snapshot.output_tasks.iter().any(|task| {
             task.id == id && matches!(task.status, TaskStatus::Failed | TaskStatus::RefreshFailed)
@@ -1185,7 +1263,52 @@ impl Ui {
         cx.notify();
     }
 
-    fn task_output(&self, colors: Palette, cx: &Context<Self>) -> Option<Div> {
+    fn log_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        match (key.key.as_str(), key.modifiers.platform) {
+            ("a", true) => {
+                if let Some(log) = self.snapshot.output_tasks.iter()
+                    .find(|task| Some(task.id) == self.log_selected && !task.lines.is_empty())
+                {
+                    self.log_follow = false;
+                    self.log_selection = Some(LogSelection::all(log.lines.clone(), log.omitted_lines));
+                }
+            }
+            ("c", true) => {
+                if let Some(selection) = self.log_selection.as_ref().filter(|s| !s.is_empty()) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(selection.text()));
+                }
+            }
+            ("escape", false) => self.log_selection = None,
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn drag_log(&mut self, rows: &VisibleRows, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(selection) = self.log_selection.as_mut().filter(|s| s.dragging) else { return };
+        let scroll = self.log_scroll.0.borrow().base_handle.clone();
+        let bounds = scroll.bounds();
+        let offset = scroll.offset();
+        let limit = scroll.max_offset();
+        let step = |value: Pixels, start: Pixels, end: Pixels| {
+            (value.clamp(start, end) - value).clamp(px(-14.), px(14.))
+        };
+        let next = point(
+            (offset.x + step(position.x, bounds.left(), bounds.right())).clamp(-limit.width, px(0.)),
+            (offset.y + step(position.y, bounds.top(), bounds.bottom())).clamp(-limit.height, px(0.)),
+        );
+        let changed = rows.hit(position, &selection.lines).is_some_and(|to| selection.extend(to));
+        if next != offset {
+            scroll.set_offset(next);
+        }
+        if changed || next != offset {
+            cx.notify();
+        }
+    }
+
+    fn task_output(&self, window: &mut Window, colors: Palette, cx: &Context<Self>) -> Option<Div> {
         let selected = self.log_selected.filter(|_| self.log_open)?;
         let log = self.snapshot.output_tasks.iter().find(|task| task.id == selected)?;
         let tabs = div()
@@ -1203,6 +1326,7 @@ impl Ui {
                     || task.title.clone(), |(index, _)| format!("{}…", &task.title[..index]),
                 );
                 let (status, color) = task_status(task.status, colors);
+                let details = SharedString::from(format!("{}  {}", log_time(task.submitted_at), task.title));
                 button(
                     format!("install-output-tab-{id}"),
                     &label,
@@ -1213,9 +1337,12 @@ impl Ui {
                 .flex_shrink_0()
                 .gap_2()
                 .child(div().text_color(color).child(status))
+                .tooltip(move |_, cx| cx.new(|_| SidebarTooltip(details.clone(), colors)).into())
                 .on_click(cx.listener(move |view, _, _, cx| view.view_task_log(id, cx)))
             }));
-        let lines = log.lines.clone();
+        let selection = self.log_selection.as_ref();
+        let lines = selection.map_or_else(|| log.lines.clone(), |s| s.lines.clone());
+        let omitted = selection.map_or(log.omitted_lines, |s| s.omitted);
         if self.log_follow && !lines.is_empty() {
             self.log_scroll
                 .scroll_to_item_strict(lines.len() - 1, ScrollStrategy::Bottom);
@@ -1226,7 +1353,9 @@ impl Ui {
             .max_by_key(|(_, line)| line.len())
             .map(|(ix, _)| ix);
         let count = lines.len();
-        let waiting = self.snapshot.install_wait_message(log);
+        let waiting = self.snapshot.install_wait_message(log).or_else(|| {
+            log.archived().then(|| "该任务没有保存的输出".to_owned())
+        });
         let mut header = div()
             .flex()
             .items_center()
@@ -1239,6 +1368,8 @@ impl Ui {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(log.title.clone()),
             )
+            .child(div().flex_shrink_0().text_size(px(12.)).text_color(colors.muted)
+                .child(format!("{}{}", if log.archived() { "历史 · " } else { "" }, log_time(log.submitted_at))))
             .children(log.elapsed().map(|duration| {
                 let seconds = duration.as_secs();
                 let label = if log.status == TaskStatus::Running { "已执行" } else { "耗时" };
@@ -1255,7 +1386,7 @@ impl Ui {
                         view.sync(cx);
                     }))
             }))
-            .children(matches!(log.status, TaskStatus::Failed | TaskStatus::RefreshFailed).then(|| {
+            .children((!log.archived() && matches!(log.status, TaskStatus::Failed | TaskStatus::RefreshFailed)).then(|| {
                 let label = if log.status == TaskStatus::RefreshFailed { "重新读取" } else { "重试" };
                 button("retry-install", label, ButtonStyle::Plain, true, colors)
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -1291,37 +1422,45 @@ impl Ui {
                     cx,
                 )
             }));
-        if log.omitted_lines > 0 {
+        if omitted > 0 {
             header = header.child(
                 div()
                     .text_color(colors.muted)
-                    .child(format!("较早的 {} 行已省略", log.omitted_lines)),
+                    .child(format!("较早的 {omitted} 行已省略")),
             );
         }
         if !self.log_follow {
+            let pending = (log.omitted_lines + log.lines.len()).saturating_sub(omitted + count);
+            let label = if pending > 0 { format!("跳到最新（+{pending}）") } else { "跳到最新".into() };
             header = header.child(button(
                 "follow-install-output",
-                "跳到最新",
+                &label,
                 ButtonStyle::Plain,
                 true,
                 colors,
             )
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.log_follow = true;
+                    view.log_selection = None;
                     cx.notify();
                 })));
         }
         let output = lines.clone();
+        let selected_text = selection.filter(|s| !s.is_empty()).cloned();
         header = header.child(copy_control(
             "copy-install-output",
-            "复制输出",
+            if selected_text.is_some() { "复制选中" } else { "复制输出" },
             count != 0,
-            move || output.iter().map(|line| line.as_ref()).collect::<Vec<_>>().join("\n"),
+            move || match &selected_text {
+                Some(selection) => selection.text(),
+                None => output.iter().map(|line| line.as_ref()).collect::<Vec<_>>().join("\n"),
+            },
             colors,
             cx,
         ));
 
         let body = div()
+            .id("install-output-body")
             .h(px(160.))
             .min_w_0()
             .rounded_md()
@@ -1333,21 +1472,97 @@ impl Ui {
                 .text_color(colors.muted)
                 .child(waiting.unwrap_or_else(|| "等待命令输出…".into()))
         } else {
-            body.child(
-                uniform_list(
+            let rows = VisibleRows::default();
+            let down_rows = rows.clone();
+            let down_lines = lines.clone();
+            let painted = rows.clone();
+            let selection = selection.cloned();
+            if selection.as_ref().is_some_and(|s| s.dragging) {
+                let frame_rows = rows.clone();
+                cx.on_next_frame(window, move |view, window, cx| {
+                    if view.log_selected == Some(selected) {
+                        view.drag_log(&frame_rows, window.mouse_position(), cx);
+                    }
+                });
+            }
+            let release_rows = rows.clone();
+            let moved = cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
+                if event.dragging() {
+                    view.drag_log(&rows, event.position, cx);
+                }
+            });
+            let released = cx.listener(move |view, event: &gpui::MouseUpEvent, _, cx| {
+                if event.button == gpui::MouseButton::Left
+                    && let Some(selection) = view.log_selection.as_mut().filter(|s| s.dragging)
+                {
+                    if let Some(at) = release_rows.hit(event.position, &selection.lines) {
+                        selection.extend(at);
+                    }
+                    selection.dragging = false;
+                    if selection.is_empty() {
+                        view.log_selection = None;
+                    }
+                    cx.notify();
+                }
+            });
+            body.relative()
+                .track_focus(&self.log_focus)
+                .cursor(gpui::CursorStyle::IBeam)
+                .on_key_down(cx.listener(Self::log_key))
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    let Some(at) = down_rows.hit(event.position, &down_lines) else { return };
+                    view.log_focus.focus(window);
+                    view.log_follow = false;
+                    if event.modifiers.shift && let Some(selection) = &mut view.log_selection {
+                        selection.extend(at);
+                        selection.dragging = true;
+                    } else {
+                        let selection = LogSelection::new(down_lines.clone(), omitted, at, event.click_count);
+                        view.log_selection = (selection.dragging || !selection.is_empty()).then_some(selection);
+                    }
+                    cx.notify();
+                }))
+                .child(canvas(|_, _, _| (), move |_, (), window, _| {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture && event.dragging() {
+                            moved(event, window, cx);
+                        }
+                    });
+                    window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            released(event, window, cx);
+                        }
+                    });
+                }).absolute().inset_0())
+                .child(uniform_list(
                     SharedString::from(format!("install-output-{}", log.id)),
                     count,
                     move |range, _, _| {
                         range
                             .map(|ix| {
-                                div()
+                                let mut text = gpui::StyledText::new(SharedString::new(lines[ix].clone()));
+                                if let Some(range) = selection.as_ref().and_then(|s| s.range(ix))
+                                    && !range.is_empty()
+                                {
+                                    text = text.with_highlights([(range, gpui::HighlightStyle {
+                                        background_color: Some(colors.accent.into()),
+                                        color: Some(colors.accent_text.into()),
+                                        ..Default::default()
+                                    })]);
+                                }
+                                let layout = text.layout().clone();
+                                let painted = painted.clone();
+                                div().relative()
                                     .h(px(17.))
                                     .px_3()
                                     .whitespace_nowrap()
                                     .font_family("Menlo")
                                     .text_size(px(11.))
                                     .line_height(px(17.))
-                                    .child(SharedString::new(lines[ix].clone()))
+                                    .child(text)
+                                    .child(canvas(|_, _, _| (), move |bounds, (), _, _| {
+                                        painted.record(ix, bounds, layout);
+                                    }).absolute().inset_0())
                             })
                             .collect()
                     },
@@ -1362,8 +1577,7 @@ impl Ui {
                     }
                     cx.stop_propagation();
                 }))
-                .size_full(),
-            )
+                .size_full())
         };
         Some(
             div()
@@ -1377,17 +1591,15 @@ impl Ui {
                 .bg(colors.surface)
                 .child(div().flex().items_center().gap_2()
                     .child(tabs)
+                    .children(self.snapshot.output_tasks.iter().any(|task| !task.status.active()).then(|| {
+                        button("clear-finished-logs", "清空已结束", ButtonStyle::Plain, true, colors)
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|view, _, window, cx| view.clear_task_output(window, cx)))
+                    }))
                     .child(button("close-install-output", "×", ButtonStyle::Plain, true, colors)
                         .size(px(28.)).px_0().text_size(px(18.))
-                        .tooltip(move |_, cx| cx.new(|_| SidebarTooltip("关闭输出", colors)).into())
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if let Some(id) = view.log_selected {
-                                view.controller.acknowledge_failure(id, view.snapshot.generation);
-                            }
-                            view.log_open = false;
-                            view.sync(cx);
-                            cx.notify();
-                        }))))
+                        .tooltip(move |_, cx| cx.new(|_| SidebarTooltip("关闭输出".into(), colors)).into())
+                        .on_click(cx.listener(|view, _, _, cx| view.close_task_output(cx)))))
                 .child(header)
                 .child(body),
         )
@@ -1401,12 +1613,18 @@ impl Ui {
         cx: &Context<Self>,
     ) -> Div {
         let enabled = self.snapshot.busy.is_none();
+        let details = self.snapshot.runtime_details.as_ref()
+            .filter(|(selected, _)| selected == target)
+            .map(|(_, details)| details);
         let (name, version) = match target {
             RuntimeTarget::Php(formula) => {
-                let version = self.snapshot.formulae.iter()
-                    .find(|entry| &entry.name == formula)
-                    .and_then(|entry| entry.installed_versions.last())
-                    .map_or_else(|| formula.clone(), |version| format!("PHP {version} · Homebrew"));
+                let version = match details {
+                    Some(RuntimeDetails::Php(entries)) if !entries.is_empty() => {
+                        let id = entries[0].php_version_id;
+                        format!("PHP {}.{}.{} · Homebrew · {formula}", id / 10000, id / 100 % 100, id % 100)
+                    }
+                    _ => formula.clone(),
+                };
                 ("PHP 扩展", version)
             }
             RuntimeTarget::Npm(tool) => ("npm 工具", runtime_title(tool)),
@@ -1429,9 +1647,6 @@ impl Ui {
                     view.close_actions(cx);
                     cx.notify();
                 })));
-        let details = self.snapshot.runtime_details.as_ref()
-            .filter(|(selected, _)| selected == target)
-            .map(|(_, details)| details);
         let content = match (target, details) {
             (RuntimeTarget::Php(formula), Some(RuntimeDetails::Php(extensions))) => {
                 self.php_extension_list(formula, extensions, window, colors, cx)
@@ -1465,7 +1680,12 @@ impl Ui {
                 && matches!(entry.state, ExtensionState::Missing | ExtensionState::Broken)
         });
         let mut content = card_list();
-        if can_install {
+        if let Some(warning) = extensions.iter().find_map(|entry| entry.management_warning.as_ref()) {
+            content = content.child(
+                panel(colors).px_4().py_2().text_color(colors.danger).text_size(px(13.))
+                    .child(format!("扩展只读 · {warning}")),
+            );
+        } else if can_install {
             content = content.child(
                 panel(colors).px_4().py_2().flex().items_center().gap_3()
                     .child("扩展安装版本")
@@ -1478,6 +1698,42 @@ impl Ui {
         content.children(extensions.iter().map(|entry| {
             let name = entry.extension.label();
             let bundled = entry.extension.is_bundled();
+            let writable = entry.management_warning.is_none();
+            let installable = writable && !bundled
+                && matches!(entry.state, ExtensionState::Missing | ExtensionState::Broken);
+            let compatibility = self.snapshot.php_compatibility.get(&entry.extension);
+            let block = if installable {
+                let metadata = match compatibility {
+                    Some(PhpCompatibility::Available(info)) => Some(info),
+                    _ => None,
+                };
+                php_compatibility::installation_block(
+                    entry.extension, entry.php_version_id, requested.as_deref(), metadata,
+                )
+            } else {
+                None
+            };
+            let blocked = block.is_some();
+            let (warning, hint) = if blocked {
+                (block, None)
+            } else if installable {
+                match compatibility {
+                    Some(PhpCompatibility::Available(info)) => {
+                        let warning = info.warning(entry.php_version_id, requested.as_deref());
+                        let hint = if requested.is_none() {
+                            info.preferred_version(entry.php_version_id).map(|version| format!("将安装 {version}"))
+                        } else {
+                            None
+                        };
+                        (warning, hint)
+                    }
+                    Some(PhpCompatibility::Checking) => (None, Some("正在查询兼容性…".into())),
+                    Some(PhpCompatibility::Unavailable) => (None, Some("安装时由 PIE 检查版本".into())),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
             let status = match entry.state {
                 ExtensionState::Enabled if bundled => "PHP 自带 · 缓存已开启",
                 ExtensionState::Disabled if bundled => "PHP 自带 · 缓存已关闭",
@@ -1486,11 +1742,17 @@ impl Ui {
                 ExtensionState::External => "外部管理 · 未加载",
                 state => state.label(),
             };
-            let label = [Some(status), entry.version.as_deref(), entry.detail]
+            let label = [Some(status), entry.version.as_deref(), entry.detail, hint.as_deref()]
                 .into_iter().flatten()
                 .collect::<Vec<_>>().join(" · ");
             let main = match entry.state {
                 ExtensionState::Missing | ExtensionState::Broken if bundled => None,
+                ExtensionState::Missing | ExtensionState::Broken if blocked => {
+                    Some(("不兼容", ExtensionOperation::Install(requested.clone())))
+                }
+                ExtensionState::Missing | ExtensionState::Broken if warning.is_some() => {
+                    Some(("尝试安装", ExtensionOperation::Install(requested.clone())))
+                }
                 ExtensionState::Missing => Some(("安装", ExtensionOperation::Install(requested.clone()))),
                 ExtensionState::Enabled => Some(("停用", ExtensionOperation::Disable)),
                 ExtensionState::Disabled => Some(("启用", ExtensionOperation::Enable)),
@@ -1500,13 +1762,13 @@ impl Ui {
             let mut actions = Vec::new();
             if let Some((text, operation)) = main {
                 let (style, enabled) = if matches!(&operation, ExtensionOperation::Install(_)) {
-                    (ButtonStyle::Primary, self.snapshot.install_controls_enabled())
+                    (ButtonStyle::Primary, !blocked && self.snapshot.install_controls_enabled())
                 } else {
                     (ButtonStyle::Plain, enabled)
                 };
                 actions.push(self.action_button(
-                    format!("php-extension-main-{name}"), text, style, enabled,
-                    Action::PhpExtension(formula.to_owned(), entry.extension, operation), colors, cx,
+                    format!("php-extension-main-{name}"), text, style, enabled && writable,
+                    Action::PhpExtension(formula.to_owned(), entry.php_version_id, entry.extension, operation), colors, cx,
                 ));
             }
             if entry.config.is_some() {
@@ -1517,11 +1779,20 @@ impl Ui {
             }
             if !bundled && matches!(entry.state, ExtensionState::Enabled | ExtensionState::Disabled | ExtensionState::Broken) {
                 actions.push(self.action_button(
-                    format!("php-extension-uninstall-{name}"), "卸载", ButtonStyle::Plain, enabled,
-                    Action::PhpExtension(formula.to_owned(), entry.extension, ExtensionOperation::Uninstall), colors, cx,
+                    format!("php-extension-uninstall-{name}"), "卸载", ButtonStyle::Plain, enabled && writable,
+                    Action::PhpExtension(formula.to_owned(), entry.php_version_id, entry.extension, ExtensionOperation::Uninstall), colors, cx,
                 ));
             }
-            self.tool_row(name, label, actions, format!("php-extension-{name}"), colors, cx)
+            let id = format!("php-extension-{name}");
+            if let Some(warning) = warning {
+                panel(colors).flex().items_center().gap_3().px_4().py_2()
+                    .child(div().flex_1().min_w_0()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+                        .child(div().text_color(colors.danger).text_size(px(12.)).child(format!("{label} · {warning}"))))
+                    .child(self.row_actions(id, actions, colors, cx))
+            } else {
+                self.tool_row(name, label, actions, id, colors, cx)
+            }
         }))
     }
 
@@ -1537,15 +1808,22 @@ impl Ui {
         let package = self.runtime_input.text.trim().to_owned();
         card_list()
             .child(panel(colors).px_4().py_3().flex().flex_col().gap_2()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("npm {}", info.version)))
-                .child(div().truncate().text_color(colors.muted).child(format!("全局安装路径  {}", info.prefix.display())))
+                .child(div().font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("Node.js {} · npm {}", info.selection.node_version, info.selection.npm_version)))
+                .child(div().flex().items_center().gap_2()
+                    .child(div().flex_1().min_w_0().truncate().text_color(colors.muted)
+                        .child(format!("全局目录  {}", info.selection.prefix.display())))
+                    .child(copy_button("npm-copy-prefix", "复制路径", info.selection.prefix.display().to_string(), colors, cx)))
+                .children(info.selection.warning.as_ref().map(|warning| {
+                    div().text_size(px(13.)).text_color(colors.danger).child(warning.clone())
+                }))
                 .child(div().flex().items_center().gap_2()
                     .child(self.runtime_input.field(
                         "npm-package", &self.runtime_focus, window, "包名或包名@版本", 48, colors,
                     ).on_key_down(cx.listener(|view, event, _, cx| view.runtime_input.key(event, cx))))
                     .child(self.action_button(
                         "npm-install", "全局安装", ButtonStyle::Primary, enabled && !package.is_empty(),
-                        Action::NpmChange(target.clone(), package, true), colors, cx,
+                        Action::NpmChange(target.clone(), info.selection.clone(), package, true), colors, cx,
                     )),
                 ),
             )
@@ -1555,7 +1833,7 @@ impl Ui {
             .children(info.packages.iter().map(|package| {
                 let remove = self.action_button(
                     format!("npm-remove-{}", package.name), "卸载", ButtonStyle::Plain, enabled,
-                    Action::NpmChange(target.clone(), package.name.clone(), false), colors, cx,
+                    Action::NpmChange(target.clone(), info.selection.clone(), package.name.clone(), false), colors, cx,
                 );
                 self.tool_row(package.name.clone(), package.version.clone(), vec![remove],
                     format!("npm-tool-{}", package.name), colors, cx)
@@ -1585,19 +1863,43 @@ impl Ui {
     }
 
     fn developer_tools(&self, environment: Environment, colors: Palette, cx: &Context<Self>) -> Option<Div> {
-        let tools = DeveloperTool::for_environment(environment);
-        if tools.is_empty() || !self.snapshot.brew_available() {
-            return None;
-        }
-        Some(section("开发工具", colors.muted).child(card_list().children(tools.iter().map(|tool| {
-            let version = self.snapshot.developer_tools.get(tool.formula());
-            let actions = version.is_none().then(|| self.action_button(
-                format!("install-tool-{}", tool.formula()), "安装", ButtonStyle::Primary,
-                self.snapshot.install_controls_enabled(), Action::InstallDeveloperTool(*tool), colors, cx,
-            )).into_iter().collect();
+        let mut rows = Vec::new();
+        for &tool in DeveloperTool::for_environment(environment) {
+            let key = tool.formula();
+            let brew_available = self.snapshot.brew_available();
+            let version = self.snapshot.developer_tools.get(key);
+            let install = |label, style| self.action_button(
+                format!("install-tool-{key}"), label, style, self.snapshot.install_controls_enabled(),
+                Action::InstallDeveloperTool(tool), colors, cx,
+            );
+            let sources = self.snapshot.mise_developer_tools.get(key).into_iter().flatten()
+                .chain(self.snapshot.npm_developer_tools.get(key).into_iter().flatten());
+            let mut offered_brew = false;
+            for (index, source) in sources.enumerate() {
+                let id = format!("developer-tool-{key}-{index}");
+                let mut actions: Vec<_> = source.path.as_ref().map(|path| {
+                    copy_button(format!("{id}-path"), "复制路径", path.display().to_string(), colors, cx)
+                }).into_iter().collect();
+                if brew_available && version.is_none() && !offered_brew {
+                    let label = if source.label(tool) == tool.label() {
+                        "另装 Homebrew 版"
+                    } else {
+                        "另装 Yarn Classic（Homebrew）"
+                    };
+                    actions.push(install(label, ButtonStyle::Plain));
+                    offered_brew = true;
+                }
+                rows.push(self.tool_row(source.label(tool), format!("{} · {}", source.manager, source.version),
+                    actions, id, colors, cx));
+            }
+            if !brew_available || offered_brew {
+                continue;
+            }
+            let actions = version.is_none().then(|| install("安装", ButtonStyle::Primary)).into_iter().collect();
             let status = version.map_or_else(|| "Homebrew · 未安装".into(), |version| format!("Homebrew · {version}"));
-            self.tool_row(tool.label(), status, actions, format!("developer-tool-{}", tool.formula()), colors, cx)
-        }))))
+            rows.push(self.tool_row(tool.label(), status, actions, format!("developer-tool-{key}"), colors, cx));
+        }
+        (!rows.is_empty()).then(|| section("开发工具", colors.muted).child(card_list().children(rows)))
     }
 
     fn tool_row(
@@ -1763,8 +2065,10 @@ impl Ui {
             CurrentJavaStatus::Ready(Some(java)) => {
                 card.child(div().font_weight(FontWeight::SEMIBOLD)
                     .child(java.version.clone().unwrap_or_else(|| "Java".into())))
+                    .child(div().text_size(px(13.)).text_color(colors.muted).child(java.home_status))
                     .children([
                         ("java", Some(java.executable.as_path())),
+                        ("java.home", java.runtime_home.as_deref()),
                         ("JAVA_HOME", java.java_home.as_deref()),
                     ].into_iter().filter_map(|(label, path)| {
                         let path = path?.display().to_string();
@@ -2131,6 +2435,14 @@ impl Ui {
             ))
     }
 
+    fn mise_restriction(&self, environment: Environment, version: &str) -> Option<&'static str> {
+        Mise::install_restriction(environment, version, self.snapshot.mise_version.as_deref())
+            .or_else(|| match self.mise_catalogs.get(&environment) {
+                Some(MiseCatalog::Ready(data)) => data.restriction(version),
+                _ => None,
+            })
+    }
+
     fn mise_install(
         &self,
         environment: Environment,
@@ -2138,6 +2450,12 @@ impl Ui {
         colors: Palette,
         cx: &Context<Self>,
     ) -> Div {
+        let version = self.mise_version.version();
+        let restriction = self.mise_restriction(environment, &version);
+        let hint = restriction.map(|text| (text, colors.danger)).or_else(|| {
+            crate::mise_hints::warning(environment, &version, self.snapshot.mise_version.as_deref())
+                .map(|text| (text, colors.warning))
+        });
         section("Mise 安装", colors.muted).child(
             panel(colors)
                 .flex()
@@ -2200,12 +2518,15 @@ impl Ui {
                             "mise-install",
                             "安装",
                             ButtonStyle::Primary,
-                            self.snapshot.install_controls_enabled(),
-                            Action::InstallMise(environment, self.mise_version.version()),
+                            self.snapshot.install_controls_enabled() && restriction.is_none(),
+                            Action::InstallMise(environment, version),
                             colors,
                             cx,
                         ).h(INPUT_HEIGHT)),
                 )
+                .children(hint.map(|(text, color)| {
+                    div().text_size(px(12.)).text_color(color).child(text)
+                }))
                 .child(
                     div()
                         .text_size(px(12.))
@@ -2229,16 +2550,23 @@ impl Ui {
             return;
         };
         self.mise_catalogs.insert(environment, MiseCatalog::Loading);
+        let path = mise.path().to_owned();
+        let version = self.snapshot.mise_version.clone();
         let proxy = self.snapshot.settings.proxy.clone();
         let lookup = cx
             .background_executor()
             .spawn(async move { mise.available_versions(environment, Some(&proxy)) });
         cx.spawn(async move |view, cx| {
             let catalog = match lookup.await {
-                Ok(versions) => MiseCatalog::Ready(versions),
+                Ok(data) => MiseCatalog::Ready(data),
                 Err(error) => MiseCatalog::Failed(format!("{error:#}")),
             };
             let _ = view.update(cx, |view, cx| {
+                if view.snapshot.mise_version != version
+                    || view.snapshot.mise.as_ref().map(Mise::path) != Some(path.as_path())
+                {
+                    return;
+                }
                 view.mise_catalogs.insert(environment, catalog);
                 cx.notify();
             });
@@ -2261,7 +2589,7 @@ impl Ui {
             .p_2()
             .bg(colors.background);
         let versions = match self.mise_catalogs.get(&environment) {
-            Some(MiseCatalog::Ready(versions)) => versions,
+            Some(MiseCatalog::Ready(data)) => &data.versions,
             Some(MiseCatalog::Failed(error)) => {
                 let details = error.clone();
                 return content.child(
@@ -2289,11 +2617,22 @@ impl Ui {
             _ => return content.child(div().text_color(colors.muted).child("正在读取 Mise 版本…")),
         };
         let query = self.mise_search.text.trim();
-        let versions: Vec<_> = versions
+        let mut versions: Vec<_> = versions
             .iter()
             .filter(|version| version.contains(query))
             .cloned()
             .collect();
+        let no_downloads = query.is_empty() && versions.is_empty();
+        // A missing download does not invalidate an existing local installation.
+        let installed: BTreeSet<_> = self.snapshot.mise_tools.iter()
+            .filter(|tool| tool.environment == environment && tool.version.contains(query))
+            .map(|tool| tool.version.clone())
+            .collect();
+        for version in &installed {
+            if !versions.contains(version) {
+                versions.push(version.clone());
+            }
+        }
         let content = content.child(
             self.mise_search
                 .field(
@@ -2306,22 +2645,18 @@ impl Ui {
                 )
                 .on_key_down(cx.listener(Self::mise_search_key)),
         );
+        let content = content.children((no_downloads || versions.is_empty()).then(|| {
+            let message = if no_downloads {
+                "当前平台没有匹配的可安装版本"
+            } else {
+                self.mise_restriction(environment, query).unwrap_or("没有匹配的版本")
+            };
+            div().py_2().text_color(colors.muted).child(message)
+        }));
         if versions.is_empty() {
-            return content.child(
-                div()
-                    .py_2()
-                    .text_color(colors.muted)
-                    .child("没有匹配的版本"),
-            );
+            return content;
         }
 
-        let installed: BTreeSet<_> = self
-            .snapshot
-            .mise_tools
-            .iter()
-            .filter(|tool| tool.environment == environment)
-            .map(|tool| tool.version.clone())
-            .collect();
         let visible_rows = versions.len().min(6) as f32;
         content.child(
             uniform_list(
@@ -2762,9 +3097,11 @@ impl Ui {
             colors,
             cx,
         ));
+        let report = self.snapshot.service_report_for(formula);
         actions.push(self.action_button(
-            format!("diagnose-{formula}"), "日志与端口", ButtonStyle::Plain, true,
-            Action::DiagnoseService(formula.clone()), colors, cx,
+            format!("diagnose-{formula}"),
+            if report.is_some() { "收起日志与端口" } else { "日志与端口" },
+            ButtonStyle::Plain, true, Action::DiagnoseService(formula.clone()), colors, cx,
         ));
         if service.can_perform(ServiceAction::SetAutoStart(!service.auto_start)) {
             actions.push(self.action_button(
@@ -2822,19 +3159,21 @@ impl Ui {
         panel(colors)
             .child(controls)
             .child(self.service_instance(service, colors, cx))
-            .children(self.snapshot.service_report.as_ref()
-                .filter(|(selected, _)| selected == formula)
-                .map(|(_, report)| {
-                    div().mx_4().mb_3().p_3().rounded_md().bg(colors.background).flex().flex_col().gap_2()
-                        .child(div().flex().justify_end().gap_2()
-                            .children(report.connection.as_ref().map(|connection| copy_button(
-                                format!("connection-{formula}"), "复制连接命令", connection.clone(), colors, cx,
-                            )))
-                            .child(copy_button(
-                                format!("copy-report-{formula}"), "复制结果", report.details.clone(), colors, cx,
-                            )))
-                        .child(report_text(format!("diagnostics-{formula}"), &report.details, colors))
-                }))
+            .children(report.map(|report| {
+                div().mx_4().mb_3().p_3().rounded_md().bg(colors.background).flex().flex_col().gap_2()
+                    .child(div().flex().justify_end().gap_2()
+                        .children(report.connection.as_ref().map(|connection| copy_button(
+                            format!("connection-{formula}"), "复制连接命令", connection.clone(), colors, cx,
+                        )))
+                        .child(copy_button(
+                            format!("copy-report-{formula}"), "复制结果", report.details.clone(), colors, cx,
+                        ))
+                        .child(self.action_button(
+                            format!("collapse-report-{formula}"), "收起", ButtonStyle::Plain, true,
+                            Action::DiagnoseService(formula.clone()), colors, cx,
+                        )))
+                    .child(report_text(format!("diagnostics-{formula}"), &report.details, colors))
+            }))
             .children(
                 self.snapshot
                     .service_paths
@@ -3709,13 +4048,12 @@ impl Ui {
     fn mise_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "enter" if !event.keystroke.modifiers.platform => {
+                let version = self.mise_version.version();
                 if let Page::Environment(environment) = self.page
                     && self.snapshot.install_controls_enabled()
+                    && self.mise_restriction(environment, &version).is_none()
                 {
-                    self.submit(
-                        Action::InstallMise(environment, self.mise_version.version()),
-                        cx,
-                    );
+                    self.submit(Action::InstallMise(environment, version), cx);
                 }
                 cx.stop_propagation();
             }
@@ -3790,7 +4128,7 @@ impl Render for Ui {
                             .py_3()
                             .child(div().max_w(px(1000.)).mx_auto().child(content)),
                     )
-                    .children(self.task_output(colors, cx))
+                    .children(self.task_output(window, colors, cx))
                     .child(self.feedback(colors, cx)),
             )
             .child(self.sidebar_toggle(sidebar_width, colors, cx))
@@ -3806,6 +4144,20 @@ fn runtime_title(runtime: &ToolRuntime) -> String {
     }
 }
 
+fn log_time(time: SystemTime) -> String {
+    let Ok(elapsed) = time.duration_since(SystemTime::UNIX_EPOCH) else { return String::new() };
+    let Ok(seconds) = libc::time_t::try_from(elapsed.as_secs()) else { return String::new() };
+    let mut local = std::mem::MaybeUninit::uninit();
+    // localtime_r writes to our own buffer and returns null on conversion failure.
+    let time = unsafe {
+        if libc::localtime_r(&seconds, local.as_mut_ptr()).is_null() {
+            return String::new();
+        }
+        local.assume_init()
+    };
+    format!("{:02}-{:02} {:02}:{:02}", time.tm_mon + 1, time.tm_mday, time.tm_hour, time.tm_min)
+}
+
 fn task_status(status: TaskStatus, colors: Palette) -> (&'static str, Rgba) {
     match status {
         TaskStatus::Queued => ("排队中", colors.muted),
@@ -3814,6 +4166,7 @@ fn task_status(status: TaskStatus, colors: Palette) -> (&'static str, Rgba) {
         TaskStatus::Failed => ("失败", colors.danger),
         TaskStatus::RefreshFailed => ("待刷新", colors.muted),
         TaskStatus::Cancelled => ("已取消", colors.muted),
+        TaskStatus::Unconfirmed => ("未确认完成", colors.warning),
     }
 }
 
@@ -3876,7 +4229,7 @@ fn environment_icon(env: Environment, size: f32) -> Div {
         .child(symbol)
 }
 
-struct SidebarTooltip(&'static str, Palette);
+struct SidebarTooltip(SharedString, Palette);
 
 impl Render for SidebarTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -3885,7 +4238,7 @@ impl Render for SidebarTooltip {
             .py_1()
             .text_size(px(12.))
             .text_color(self.1.ink)
-            .child(self.0)
+            .child(self.0.clone())
     }
 }
 

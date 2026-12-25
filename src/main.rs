@@ -4,19 +4,27 @@ mod cache;
 mod command;
 mod config;
 mod controller;
+mod data_compatibility;
 mod diagnostics;
 mod dock;
 mod elasticsearch;
+mod flutter_archives;
 mod instance;
 mod language_tools;
 mod login;
+mod meili_assets;
 mod menu_bar;
+mod mise_compatibility;
+mod mise_hints;
+mod php_compatibility;
 mod php_extensions;
 mod runtimes;
 mod service;
+mod service_conflicts;
 mod settings;
 mod setup;
 mod sites;
+mod tool_sources;
 mod ui;
 mod updates;
 
@@ -43,6 +51,11 @@ fn main() {
     let reopened = controller.clone();
     app.on_reopen(move |cx| show_window(&reopened, cx));
     app.run(move |cx| {
+        let history = controller.clone();
+        cx.on_app_quit(move |_| {
+            history.flush_history();
+            std::future::ready(())
+        }).detach();
         let at_login = login::launched_at_login();
         let quiet_login = at_login && controller.snapshot().settings.quiet_login;
         if at_login {

@@ -68,16 +68,32 @@ pub fn php_ini(php_bin: &Path) -> Result<PathBuf> {
     php_loaded_ini(php_bin)?.context("此 PHP 版本没有加载 php.ini")
 }
 
+pub(crate) fn php_ini_value(value: &str) -> &str {
+    // PHP 8.6 quotes paths in the output of php --ini.
+    let value = value.trim();
+    value
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .unwrap_or(value)
+}
+
 pub fn php_loaded_ini(php_bin: &Path) -> Result<Option<PathBuf>> {
-    let output = command_text(
-        Command::new(php_bin.join("php")).arg("--ini"),
-        "读取 PHP 配置",
-    )?;
+    read_php_ini(Command::new(php_bin.join("php")))
+}
+
+pub(crate) fn php_default_ini(php_bin: &Path) -> Result<Option<PathBuf>> {
+    let mut php = Command::new(php_bin.join("php"));
+    php.env_remove("PHPRC").env_remove("PHP_INI_SCAN_DIR");
+    read_php_ini(php)
+}
+
+fn read_php_ini(mut php: Command) -> Result<Option<PathBuf>> {
+    let output = command_text(php.arg("--ini"), "读取 PHP 配置")?;
     Ok(output
         .lines()
         .find_map(|line| {
             line.strip_prefix("Loaded Configuration File:")
-                .map(str::trim)
+                .map(php_ini_value)
         })
         .map(PathBuf::from)
         .filter(|path| path.is_absolute()))
@@ -111,6 +127,28 @@ pub fn service_file(
     plist: &Path,
 ) -> Result<PathBuf> {
     LaunchJob::read(plist)?.config_file(prefix, opt, formula, environment)
+}
+
+pub(crate) fn php_fpm_environment(plist: &Path) -> Result<BTreeMap<String, String>> {
+    let job = LaunchJob::read(plist)?;
+    if job.ignores_php_ini() {
+        return Ok(BTreeMap::from([("PHP_INI_SCAN_DIR".into(), String::new())]));
+    }
+    let cwd = job.working_directory.as_deref().unwrap_or(Path::new("/"));
+    let mut variables = BTreeMap::new();
+    for key in ["PHPRC", "PHP_INI_SCAN_DIR"] {
+        if let Some(value) = job.environment_variables.get(key) {
+            let paths = value.split(':').map(|path| {
+                if path.is_empty() {
+                    String::new()
+                } else {
+                    cwd.join(path).to_string_lossy().into_owned()
+                }
+            }).collect::<Vec<_>>();
+            variables.insert(key.to_owned(), paths.join(":"));
+        }
+    }
+    Ok(variables)
 }
 
 pub fn service_paths(
@@ -163,9 +201,11 @@ pub fn service_paths(
             .or_else(|| config_setting(config.as_deref(), "dir", " ").map(|value| cwd.join(value))),
         _ => None,
     };
-    let php_ini = (environment == Environment::Php)
+    let php_ini = (environment == Environment::Php && !job.ignores_php_ini())
         .then(|| {
             option(args, &["-c", "--php-ini"])
+                .or_else(|| job.environment_variables.get("PHPRC").map(String::as_str)
+                    .filter(|value| !value.is_empty()))
                 .map(|value| cwd.join(value))
                 .map(|path| {
                     if path.is_dir() {
@@ -174,7 +214,7 @@ pub fn service_paths(
                         path
                     }
                 })
-                .or_else(|| php_loaded_ini(&opt.join("bin")).ok().flatten())
+                .or_else(|| php_default_ini(&opt.join("bin")).ok().flatten())
         })
         .flatten();
     Ok(ServicePaths {
@@ -186,19 +226,37 @@ pub fn service_paths(
     })
 }
 
-fn config_setting(path: Option<&Path>, key: &str, separator: &str) -> Option<String> {
+pub(crate) fn config_setting(path: Option<&Path>, key: &str, separator: &str) -> Option<String> {
     let source = std::fs::read_to_string(path?).ok()?;
     source.lines().rev().find_map(|line| {
-        let (name, value) = line.trim().split_once(separator)?;
-        if name.trim() != key {
+        let (name, value) = if separator == " " {
+            line.trim().split_once(char::is_whitespace)?
+        } else {
+            line.trim().split_once(separator)?
+        };
+        let name = name.trim();
+        if name != key && !(separator == " " && name.eq_ignore_ascii_case(key)) {
             return None;
         }
-        let value = value.split('#').next()?.trim().trim_matches(['\'', '"']);
+        let value = value.trim();
+        let value = match value.chars().next()? {
+            quote @ ('\'' | '"') => value[1..].split_once(quote)?.0,
+            _ => value.split('#').next()?.trim(),
+        };
         (!value.is_empty()).then(|| value.to_owned())
     })
 }
 
+pub(crate) fn nginx_default_config(prefix: &Path) -> PathBuf {
+    prefix.join("etc/nginx/nginx.conf")
+}
+
 impl LaunchJob {
+    fn ignores_php_ini(&self) -> bool {
+        self.program_arguments.iter().skip(1)
+            .any(|arg| matches!(arg.as_str(), "-n" | "--no-php-ini"))
+    }
+
     fn read(plist: &Path) -> Result<Self> {
         let mut command = Command::new("/usr/bin/plutil");
         command
@@ -321,7 +379,7 @@ impl LaunchJob {
                         .unwrap_or_else(|| opt.to_owned());
                     return Ok(base.join(file));
                 }
-                Ok(prefix.join("etc/nginx/nginx.conf"))
+                Ok(nginx_default_config(prefix))
             }
             (Environment::Php, Some("php-fpm")) => {
                 let ini_override = || {
@@ -384,6 +442,33 @@ fn command_text(command: &mut Command, operation: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fpm_resolves_its_own_ini_environment_and_honors_no_ini() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let plist = root.join("php.plist");
+        let mut job = serde_json::json!({
+            "WorkingDirectory": root,
+            "ProgramArguments": ["php-fpm", "-y", "php-fpm.conf"],
+            "EnvironmentVariables": {
+                "PHPRC": "custom php.ini",
+                "PHP_INI_SCAN_DIR": ":conf.d:/other",
+                "UNRELATED": "ignore"
+            }
+        });
+        let paths = || service_paths(root, root, "php", Environment::Php, &plist);
+        fs::write(&plist, job.to_string())?;
+        let env = php_fpm_environment(&plist)?;
+        assert_eq!(env.len(), 2);
+        assert_eq!(env["PHP_INI_SCAN_DIR"], format!(":{}/conf.d:/other", root.display()));
+        assert_eq!(paths()?.php_ini, Some(root.join("custom php.ini")));
+        job["ProgramArguments"] = serde_json::json!(["php-fpm", "-n", "-y", "php-fpm.conf"]);
+        fs::write(&plist, job.to_string())?;
+        assert_eq!(php_fpm_environment(&plist)?["PHP_INI_SCAN_DIR"], "");
+        assert!(paths()?.php_ini.is_none());
+        Ok(())
+    }
 
     #[test]
     fn resolves_config_from_version_and_explicit_launch_arguments() -> Result<()> {

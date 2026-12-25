@@ -705,6 +705,20 @@ impl Brew {
             .with_context(|| format!("不支持的服务 {formula}"))
     }
 
+    pub fn managed_instance(&self, directory: &Path, formula: &str, loaded: bool) -> Result<Instance> {
+        let instance = Instance::new(directory, formula)?;
+        if formula != "php" {
+            return Ok(instance);
+        }
+        let opt = self.opt_path(formula)?;
+        if loaded {
+            // An already-running job may still use the pre-upgrade directory.
+            instance.loaded_php(&self.service_paths_at(formula, &opt)?)
+        } else {
+            instance.for_installation(&opt)
+        }
+    }
+
     pub fn prepare_instance(&self, formula: &str, instance: Option<&Instance>) -> Result<()> {
         let info = self.service_state(formula)?;
         ensure!(info.manageable(), "{formula} 由系统级 Homebrew 服务管理");
@@ -714,17 +728,29 @@ impl Brew {
         );
         if let Some(instance) = instance {
             let opt = self.opt_path(formula)?;
+            let instance = instance.for_installation(&opt)?;
             instance.prepare(&opt)?;
             instance.write_job(&opt, &info.label(formula))?;
         }
         Ok(())
     }
 
-    pub fn service_action(
+    #[cfg(test)]
+    fn service_action(
         &self,
         formula: &str,
         action: ServiceAction,
         instance: Option<&Instance>,
+    ) -> Result<Service> {
+        self.service_action_with_notice(formula, action, instance, &mut None)
+    }
+
+    pub fn service_action_with_notice(
+        &self,
+        formula: &str,
+        action: ServiceAction,
+        instance: Option<&Instance>,
+        notice: &mut Option<String>,
     ) -> Result<Service> {
         let environment = Environment::from_formula(formula)
             .filter(|environment| environment.service_label().is_some())
@@ -745,10 +771,38 @@ impl Brew {
             self.check_database_conflict(environment)?;
         }
         let file = if let Some(instance) = instance.filter(|_| needs_start) {
+            let instance = instance.for_installation(&opt)?;
+            *notice = instance.check_data_version(&opt)?;
+            if environment == Environment::Php {
+                instance.prepare(&opt)?;
+            }
             Some(instance.write_job(&opt, &info.label(formula))?)
         } else {
             None
         };
+        // Inspect the next job before stopping an existing one. A service
+        // without a readable plist can still be started by Homebrew.
+        if needs_start {
+            let plist = [file.as_deref(), info.loaded_file.as_deref(), info.file.as_deref()]
+                .into_iter().flatten().find(|path| path.is_file());
+            let paths = match plist {
+                Some(path) => config::service_paths(self.prefix(), &opt, formula, environment, path).ok(),
+                // Homebrew creates the launch agent on first start.
+                None if instance.is_none() && environment == Environment::Nginx => Some(ServicePaths {
+                    executable: opt.join("bin/nginx"),
+                    config: Some(config::nginx_default_config(self.prefix())),
+                    data: None,
+                    php_ini: None,
+                    initial_credentials: false,
+                }),
+                None => None,
+            };
+            if let Some(paths) = paths {
+                crate::diagnostics::check_service_conflicts(
+                    environment, &paths, plist, info.running, info.pid,
+                )?;
+            }
+        }
         let stop = |keep| {
             if let (Some(instance), Some(pid)) = (instance, info.pid) {
                 instance.fast_stop_postgresql(&opt, pid)?;
@@ -1329,7 +1383,8 @@ mod tests {
         fs::write(opt.join("bin/redis-server"), "")?;
         let instance = Instance::new(&fixture.0.join("usenv services"), "redis")?;
         brew.prepare_instance("redis", Some(&instance))?;
-        fs::write(instance.config(), "port 6381\n")?;
+        // This fake job must not depend on a real TCP port being free.
+        fs::write(instance.config(), "port 0\n")?;
         let data = instance.root().join("data/dump.rdb");
         fs::write(&data, "existing data")?;
 
@@ -1352,7 +1407,7 @@ mod tests {
         brew.service_action("redis", ServiceAction::Stop, Some(&instance))?;
         brew.prepare_instance("redis", None)?;
         brew.prepare_instance("redis", Some(&instance))?;
-        assert_eq!(fs::read_to_string(instance.config())?, "port 6381\n");
+        assert_eq!(fs::read_to_string(instance.config())?, "port 0\n");
         assert_eq!(fs::read_to_string(data)?, "existing data");
         Ok(())
     }
@@ -1402,6 +1457,9 @@ mod tests {
         )?;
         fs::set_permissions(php, fs::Permissions::from_mode(0o700))?;
         let instance = Instance::new(&fixture.0.join("usenv services"), "php@8.4")?;
+        assert_eq!(instance.for_installation(&opt)?.root(), instance.root());
+        fs::create_dir_all(instance.root())?;
+        fs::write(instance.root().join("php.ini"), "; usenv PHP-FPM configuration\n")?;
         instance.prepare(&opt)?;
         let ini = instance.paths(&opt).php_ini.context("missing ini")?;
         assert_eq!(fs::read(&ini)?, fs::read(&source)?);
@@ -1417,6 +1475,65 @@ mod tests {
         assert_eq!(paths.php_ini.as_ref(), Some(&ini));
         assert_eq!(fs::read_to_string(&ini)?, "memory_limit = 256M\n");
         assert_eq!(fs::read_to_string(source)?, "memory_limit = 128M\n");
+        Ok(())
+    }
+
+    #[test]
+    fn default_fpm_isolates_branches_and_preserves_legacy_files() -> Result<()> {
+        let fixture = Fixture::new("php-branches", "exit 1");
+        let brew = fixture.brew();
+        let directory = fixture.0.join("usenv services");
+        let opt = fixture.0.join("packages/php");
+        fs::create_dir_all(opt.join("bin"))?;
+        fs::create_dir_all(opt.join("sbin"))?;
+        fs::write(opt.join("sbin/php-fpm"), "")?;
+        let defaults = fixture.0.join("brew php.ini");
+        fs::write(&defaults, "memory_limit = 128M\n")?;
+        let php = opt.join("bin/php");
+        fs::write(
+            &php,
+            format!("#!/bin/sh\nprintf '%s\\n' 'Loaded Configuration File: \"{}\"'\n", defaults.display()),
+        )?;
+        fs::set_permissions(php, fs::Permissions::from_mode(0o700))?;
+        let set_version = |version: &str, api: &str| -> Result<()> {
+            let config = opt.join("bin/php-config");
+            fs::write(&config, format!(
+                "#!/bin/sh\ncase \"$1\" in\n--version) echo '{version}';;\n--extension-dir) echo '/opt/php/pecl/{api}';;\n*) exit 1;;\nesac\n"
+            ))?;
+            fs::set_permissions(config, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        };
+        let legacy = Instance::new(&directory, "php")?;
+        fs::create_dir_all(legacy.root())?;
+        let old_ini = legacy.root().join("php.ini");
+        let custom = "extension_dir = \"/opt/homebrew/lib/php/pecl/20250925\"\nmemory_limit = 256M\n";
+        fs::write(&old_ini, custom)?;
+        fs::write(legacy.config(), "[www]\nlisten = 127.0.0.1:9001\n")?;
+        set_version("8.5.0", "20250925")?;
+        let first = brew.managed_instance(&directory, "php", false)?;
+        assert_eq!(first.root(), directory.join("php/8.5"));
+        first.prepare(&opt)?;
+        assert_eq!(fs::read_to_string(first.root().join("php.ini"))?, custom);
+        assert_eq!(fs::read(first.config())?, fs::read(legacy.config())?);
+        assert!(first.legacy_php_directory().is_none());
+        fs::write(first.root().join("php.ini"), "memory_limit = 512M\n")?;
+        set_version("8.5.1", "20250925")?;
+        let patch = brew.managed_instance(&directory, "php", false)?;
+        patch.prepare(&opt)?;
+        assert_eq!(fs::read_to_string(patch.root().join("php.ini"))?, "memory_limit = 512M\n");
+        set_version("8.6.0", "20261112")?;
+        let next = brew.managed_instance(&directory, "php", false)?;
+        next.prepare(&opt)?;
+        assert_eq!(next.root(), directory.join("php/8.6"));
+        assert_eq!(fs::read(next.root().join("php.ini"))?, fs::read(&defaults)?);
+        assert_ne!(fs::read(next.config())?, fs::read(legacy.config())?);
+        assert_eq!(next.legacy_php_directory(), Some(legacy.root()));
+        assert_eq!(fs::read_to_string(old_ini)?, custom);
+        assert_eq!(legacy.clone().loaded_php(&first.paths(&opt))?.root(), first.root());
+        assert_eq!(legacy.clone().loaded_php(&legacy.paths(&opt))?.root(), legacy.root());
+        let mut outside = next.paths(&opt);
+        outside.php_ini = Some(defaults);
+        assert!(legacy.loaded_php(&outside).is_err());
         Ok(())
     }
 

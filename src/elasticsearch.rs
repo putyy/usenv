@@ -55,14 +55,22 @@ impl Elasticsearch {
     }
 
     pub fn service(&self, domain: &str) -> Service {
+        self.service_with_pid(domain).0
+    }
+
+    fn service_with_pid(&self, domain: &str) -> (Service, Option<u32>) {
         let output = Command::new("/bin/launchctl")
             .args(["print", &self.target(domain)])
             .env("LC_ALL", "C")
             .output();
+        let mut pid = None;
         let (loaded, running, status) = match output {
             Ok(output) if output.status.success() => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let running = stdout.lines().any(|line| line.trim() == "state = running");
+                if running {
+                    pid = stdout.lines().find_map(|line| line.trim().strip_prefix("pid = ")?.parse().ok());
+                }
                 let failed = stdout.lines().any(|line| {
                     line.trim()
                         .strip_prefix("last exit code = ")
@@ -79,7 +87,7 @@ impl Elasticsearch {
                 || service_not_found(&self.label(), &output.stdout) => (false, false, "none"),
             _ => (false, false, "unknown"),
         };
-        Service {
+        let service = Service {
             backend: ServiceBackend::MiseLaunchd,
             formula: self.service_name(),
             environment: Environment::Elasticsearch,
@@ -88,7 +96,8 @@ impl Elasticsearch {
             auto_start: false,
             status: status.into(),
             manageable: true,
-        }
+        };
+        (service, pid)
     }
 
     pub fn paths(&self) -> ServicePaths {
@@ -128,7 +137,7 @@ impl Elasticsearch {
     }
 
     pub fn operate(&self, domain: &str, action: ServiceAction) -> Result<()> {
-        let service = self.service(domain);
+        let (service, pid) = self.service_with_pid(domain);
         ensure!(
             service.status != "unknown",
             "无法读取 Elasticsearch 服务状态"
@@ -145,6 +154,9 @@ impl Elasticsearch {
             ServiceAction::Start if service.running => Ok(()),
             ServiceAction::Start | ServiceAction::Restart => {
                 let plist = self.prepare_job()?;
+                crate::diagnostics::check_service_conflicts(
+                    Environment::Elasticsearch, &self.paths(), Some(&plist), service.running, pid,
+                )?;
                 if service.loaded {
                     stop()?;
                 }

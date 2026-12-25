@@ -20,6 +20,9 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(12);
 const LOG_BYTES: u64 = 12 * 1024;
 const CONFIG_BYTES: u64 = 1024 * 1024;
 
+// Filter JVM properties inside the shell so unrelated settings never enter the log.
+// Python's isolated mode excludes the project from module search. Go's path mode
+// respects the project's toolchain selection without downloading a new toolchain.
 const SHELL_PROBE: &str = r#"
 builtin exec 3>| "$1" || exit 1
 shift
@@ -44,7 +47,9 @@ for name in "$@"; do
                 builtin printf 'version\0%s\0macOS 未找到可用的 Java 运行时\0\0' "$name" >&3
                 continue
             fi
-            resolved="$system_jdk/bin/$name"
+            if [[ "$name" == javac ]]; then
+                resolved="$system_jdk/bin/$name"
+            fi
         fi
         if [[ "${resolved:t}" == mise || "${resolved:t}" == rustup ]]; then
             builtin printf 'command\0%s\0which %s\0' "$resolved" "$name" >&3
@@ -68,26 +73,70 @@ for name in "$@"; do
                     IFS= read -r version < "$flutter_root/version" || true
                 fi
                 ;;
+            java)
+                builtin printf 'command\0%s\0-XshowSettings:properties -version\0' "$executable" >&3
+                runtime_home=''
+                if java_details=$("$executable" -XshowSettings:properties -version </dev/null 2>&1) ||
+                   java_details=$("$executable" -version </dev/null 2>&1); then
+                    while builtin read -r info_line; do
+                        case "$info_line" in
+                            'java.home = '*) runtime_home="${info_line#java.home = }" ;;
+                            'openjdk version '*|'java version '*|'openjdk '[0-9]*) [[ -n "$version" ]] || version="$info_line" ;;
+                        esac
+                    done <<< "$java_details"
+                    if [[ "$executable" == /usr/bin/java && "$runtime_home" == /* && -x "$runtime_home/bin/java" ]]; then
+                        resolved="$runtime_home/bin/java"
+                        builtin printf 'resolved\0%s\0' "$resolved" >&3
+                    fi
+                    builtin printf 'java_runtime\0%s\0%s\0%.1500s\0%s\0' \
+                        "$executable" "$resolved" "$version" "${JAVA_HOME-}" >&3
+                    builtin printf 'java_location\0%s\0' "$runtime_home" >&3
+                else
+                    version='无法读取 JVM 版本和 java.home'
+                fi
+                ;;
+            composer)
+                builtin printf 'command\0%s\0--version --no-ansi --no-plugins --no-scripts --no-interaction\0' "$executable" >&3
+                version=$(COMPOSER_DISABLE_NETWORK=1 "$executable" --version --no-ansi \
+                    --no-plugins --no-scripts --no-interaction </dev/null 2>&1) || true
+                ;;
             *)
                 case "$name" in
                     go) argument=version ;;
-                    java|javac) argument=-version ;;
+                    javac) argument=-version ;;
                     *) argument=--version ;;
                 esac
                 builtin printf 'command\0%s\0%s\0' "$executable" "$argument" >&3
                 if [[ "$name" == go ]]; then
                     version=$(GOTOOLCHAIN=local "$executable" "$argument" </dev/null 2>&1) || true
                 else
-                    version_status=0
-                    version=$("$executable" "$argument" </dev/null 2>&1) || version_status=$?
-                    if [[ "$name" == java && "$version_status" == 0 ]]; then
-                        builtin printf 'java_runtime\0%s\0%s\0%.1500s\0%s\0' \
-                            "$executable" "$resolved" "$version" "${JAVA_HOME-}" >&3
-                    fi
+                    version=$("$executable" "$argument" </dev/null 2>&1) || true
                 fi
                 ;;
         esac
         builtin printf 'version\0%s\0%.1500s\0%s\0' "$name" "$version" "$resolved" >&3
+        if [[ "$name" == python3 ]]; then
+            builtin printf 'command\0%s\0-I -B -m pip --version\0' "$executable" >&3
+            module_pip=$("$executable" -I -B -m pip --version </dev/null 2>/dev/null) || module_pip=''
+            builtin printf 'python_pip\0%.1500s\0' "$module_pip" >&3
+        elif [[ "$name" == go ]]; then
+            builtin printf 'command\0%s\0env GOTOOLCHAIN\0' "$executable" >&3
+            toolchain=$(GOPROXY=off GONOPROXY=none GOSUMDB=off "$executable" env GOTOOLCHAIN </dev/null 2>/dev/null) || toolchain=''
+            case "$toolchain" in
+                auto) offline_toolchain=path ;;
+                *+auto) offline_toolchain="${toolchain%+auto}+path" ;;
+                *) offline_toolchain="${toolchain:-local}" ;;
+            esac
+            builtin printf 'command\0%s\0env -json GOVERSION GOROOT GOPATH\0' "$executable" >&3
+            go_env=$(GOTOOLCHAIN="$offline_toolchain" GOPROXY=off GONOPROXY=none GOSUMDB=off \
+                "$executable" env -json GOVERSION GOROOT GOPATH </dev/null 2>/dev/null) || go_env=''
+            builtin printf 'go_env\0%.150s\0%.6000s\0' "$toolchain" "$go_env" >&3
+            if [[ -z "$go_env" && "$offline_toolchain" != local ]]; then
+                builtin printf 'command\0%s\0env -json GOROOT GOPATH (GOTOOLCHAIN=local)\0' "$executable" >&3
+                go_env=$(GOTOOLCHAIN=local "$executable" env -json GOROOT GOPATH </dev/null 2>/dev/null) || go_env=''
+                builtin printf 'go_local_env\0\0%.6000s\0' "$go_env" >&3
+            fi
+        fi
     fi
 done
 if [[ "$1" == java && -n "${JAVA_HOME-}" ]]; then
@@ -101,6 +150,8 @@ pub struct CurrentJava {
     pub executable: PathBuf,
     pub version: Option<String>,
     pub java_home: Option<PathBuf>,
+    pub runtime_home: Option<PathBuf>,
+    pub home_status: &'static str,
 }
 
 pub struct TerminalReport {
@@ -167,6 +218,9 @@ fn probe_terminal(
         .env_remove("__MISE_SESSION")
         .env("MISE_AUTO_INSTALL", "false")
         .env("MISE_NOT_FOUND_AUTO_INSTALL", "false")
+        .env("MISE_OFFLINE", "1")
+        .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("RUSTUP_AUTO_INSTALL", "0")
         .env("COREPACK_ENABLE_NETWORK", "0")
         .env("COREPACK_ENABLE_AUTO_PIN", "0")
@@ -247,6 +301,7 @@ struct TerminalProgress {
     step: String,
     done: bool,
     java: Option<CurrentJava>,
+    python_pip: Option<PathBuf>,
 }
 
 impl TerminalProgress {
@@ -267,8 +322,8 @@ impl TerminalProgress {
             self.field.clear();
             let size = match self.record[0].as_str() {
                 "ready" | "flutter" | "done" => 1,
-                "check" | "resolved" | "java_home" => 2,
-                "command" => 3,
+                "check" | "resolved" | "java_home" | "java_location" | "python_pip" => 2,
+                "command" | "go_env" | "go_local_env" => 3,
                 "version" => 4,
                 "lookup" | "java_runtime" => 5,
                 _ => bail!("无法识别终端检测输出"),
@@ -312,14 +367,61 @@ impl TerminalProgress {
                 log(&self.step);
             }
             ("version", [name, version, resolved]) => {
-                if !version.trim().is_empty() {
+                if name == "composer" {
+                    let mut reported = false;
+                    for line in version.lines().map(str::trim) {
+                        if let Some(runtime) = line.strip_prefix("PHP version ") {
+                            self.report(&format!("Composer 使用 PHP {runtime}"), log);
+                            reported = true;
+                        } else if !line.is_empty() {
+                            self.report(line, log);
+                        }
+                    }
+                    if !reported {
+                        self.report("Composer 未报告所用的 PHP 版本", log);
+                    }
+                } else if name == "go" && version.starts_with("go version ") {
+                    self.report(&format!("自带工具链  {}", version.trim()), log);
+                } else if !version.trim().is_empty() {
                     self.report(version.trim(), log);
+                    if name == "pip3"
+                        && let Some(path) = pip_module_path(version)
+                        && let Some(expected) = &self.python_pip
+                        && !same_location(expected, path)
+                    {
+                        self.report("pip3 与 python3 隔离模式加载的 pip 路径不同", log);
+                    }
                 } else if name == "flutter"
                     && let Some(version) = flutter_version(Path::new(resolved))
                 {
                     self.report(&version, log);
                 } else {
                     self.report("未返回版本信息", log);
+                }
+            }
+            ("python_pip", [version]) => {
+                self.python_pip = pip_module_path(version).map(Path::to_owned);
+                if version.is_empty() {
+                    self.report("python3 隔离模式下未检测到 pip", log);
+                } else {
+                    self.report(&format!("python3 -I -m pip  {}", version.trim()), log);
+                }
+            }
+            ("go_env" | "go_local_env", [toolchain, json]) => {
+                if !toolchain.is_empty() {
+                    self.report(&format!("GOTOOLCHAIN={toolchain}"), log);
+                }
+                if let Ok(values) = serde_json::from_str::<serde_json::Value>(json) {
+                    if kind == "go_local_env" {
+                        self.report("以下路径来自自带工具链", log);
+                    }
+                    for (key, label) in [("GOVERSION", "当前目录工具链"), ("GOROOT", "GOROOT"), ("GOPATH", "GOPATH")] {
+                        if let Some(value) = values[key].as_str().filter(|value| !value.is_empty()) {
+                            self.report(&format!("{label}  {value}"), log);
+                        }
+                    }
+                } else if kind == "go_env" {
+                    self.report("离线模式下无法确认当前目录的 Go 工具链", log);
                 }
             }
             ("java_runtime", [executable, resolved, version, home]) => {
@@ -334,7 +436,29 @@ impl TerminalProgress {
                         executable: executable.to_owned(),
                         version,
                         java_home: Path::new(home).is_absolute().then(|| PathBuf::from(home)),
+                        runtime_home: None,
+                        home_status: if home.is_empty() { "未设置 JAVA_HOME" } else { "无法确认 JAVA_HOME" },
                     });
+                }
+            }
+            ("java_location", [path]) => {
+                if let Some(java) = self.java.as_mut() {
+                    if Path::new(path).is_absolute() {
+                        let home = PathBuf::from(path);
+                        if let Some(expected) = &java.java_home {
+                            java.home_status = if same_location(expected, &home) || same_location(&expected.join("jre"), &home) {
+                                "JAVA_HOME 与运行时一致"
+                            } else {
+                                "JAVA_HOME 与运行时不一致"
+                            };
+                        }
+                        java.runtime_home = Some(home);
+                    }
+                    let status = java.home_status;
+                    if Path::new(path).is_absolute() {
+                        self.report(&format!("java.home  {path}"), log);
+                    }
+                    self.report(status, log);
                 }
             }
             ("java_home", [path]) => {
@@ -357,6 +481,18 @@ impl TerminalProgress {
     }
 }
 
+fn same_location(left: &Path, right: &Path) -> bool {
+    left == right || left.canonicalize().ok().zip(right.canonicalize().ok()).is_some_and(|(a, b)| a == b)
+}
+
+fn pip_module_path(version: &str) -> Option<&Path> {
+    let line = version.lines().find(|line| line.starts_with("pip "))?;
+    let (_, rest) = line.split_once(" from ")?;
+    let (module, _) = rest.rsplit_once(" (python ")?;
+    let path = Path::new(module);
+    path.is_absolute().then_some(path)
+}
+
 fn flutter_version(executable: &Path) -> Option<String> {
     let path = executable.parent()?.join("cache/flutter.version.json");
     let version: serde_json::Value = serde_json::from_str(&read_config(&path)?).ok()?;
@@ -369,6 +505,61 @@ mod terminal_tests {
     use std::io::Cursor;
 
     use super::*;
+
+    fn report(fields: &[&str]) -> Result<TerminalProgress> {
+        let mut events = fields.join("\0");
+        events.push('\0');
+        let mut progress = TerminalProgress::default();
+        progress.read_available(&mut Cursor::new(events.as_bytes()), &|_| {})?;
+        assert!(progress.done);
+        Ok(progress)
+    }
+
+    #[test]
+    fn reports_runtime_paths_and_does_not_guess_composer_php() -> Result<()> {
+        let progress = report(&[
+            "python_pip", "pip 26.0 from /project env/lib/pip (python 3.13)",
+            "version", "pip3", "pip 25.0 from /other/lib/pip (python 3.12)", "/other/bin/pip3",
+            "go_env", "auto", r#"{"GOVERSION":"go1.25.1","GOROOT":"/go","GOPATH":"/work"}"#,
+            "version", "composer", "Composer version 2.9\nPHP version 8.5.1 (/opt/php)", "/bin/composer",
+            "done",
+        ])?;
+        for expected in ["/project env/lib/pip", "pip 路径不同", "go1.25.1", "GOROOT  /go",
+            "GOPATH  /work", "Composer 使用 PHP 8.5.1 (/opt/php)"] {
+            assert!(progress.summary.contains(expected));
+        }
+        let progress = report(&[
+            "version", "php", "PHP 8.6.0", "/bin/php",
+            "version", "composer", "Composer version 1.0", "/bin/composer",
+            "go_env", "auto", "", "done",
+        ])?;
+        assert!(progress.summary.contains("Composer 未报告"));
+        assert!(progress.summary.contains("离线模式下无法确认"));
+        Ok(())
+    }
+
+    #[test]
+    fn java_compares_the_actual_jvm_home_including_symlinks_and_nested_jre() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(root.path(), &alias)?;
+        let home = root.path().to_str().unwrap();
+        for (expected, actual, status) in [
+            (alias.to_str().unwrap(), home, "JAVA_HOME 与运行时一致"),
+            ("/test/jdk", "/test/jdk/jre", "JAVA_HOME 与运行时一致"),
+            ("/test/jdk", home, "JAVA_HOME 与运行时不一致"),
+            ("", home, "未设置 JAVA_HOME"),
+        ] {
+            let progress = report(&[
+                "java_runtime", "/usr/bin/java", "/test/bin/java", "openjdk version 25", expected,
+                "java_location", actual, "done",
+            ])?;
+            let java = progress.java.unwrap();
+            assert_eq!(java.home_status, status);
+            assert_eq!(java.runtime_home.as_deref(), Some(Path::new(actual)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn displays_complete_events_and_retains_an_incomplete_field() -> Result<()> {
@@ -416,10 +607,17 @@ pub fn service(
     }
     .unwrap_or_default();
     let config = paths.config.as_deref().and_then(read_config).unwrap_or_default();
-    let (ports, socket) = endpoints(environment, &job, paths, &config, managed_root);
+    let (ports, socket, _) = endpoints(environment, &job, paths, &config, managed_root);
     let mut details = String::new();
     if let Some(path) = &paths.config {
         let _ = writeln!(details, "配置文件 {}", path.display());
+    }
+    if managed_root.is_some() {
+        let warning = crate::data_compatibility::check(environment, paths)
+            .unwrap_or_else(|error| Some(format!("{error:#}")));
+        if let Some(warning) = warning {
+            let _ = writeln!(details, "数据版本检查  {warning}");
+        }
     }
     if let Some(socket) = &socket {
         let _ = writeln!(details, "Unix socket {socket}");
@@ -546,13 +744,35 @@ fn config_value(value: &str) -> &str {
         .trim_matches(['"', '\''])
 }
 
+pub(crate) fn check_service_conflicts(
+    environment: Environment,
+    paths: &ServicePaths,
+    plist: Option<&Path>,
+    running: bool,
+    pid: Option<u32>,
+) -> Result<()> {
+    let job = match plist {
+        Some(file) => {
+            let Some(job) = LaunchJob::read(file) else { return Ok(()) };
+            job
+        }
+        None => LaunchJob::default(),
+    };
+    let config = paths.config.as_deref().and_then(read_config).unwrap_or_default();
+    let (_, _, bindings) = endpoints(environment, &job, paths, &config, None);
+    bindings.check(environment.service_label().unwrap_or(environment.label()), running, pid)
+}
+
+// Keep diagnostic guesses separate from explicit bind targets. Neither
+// default ports nor stale PID files are evidence for refusing a start.
 fn endpoints(
     environment: Environment,
     job: &LaunchJob,
     paths: &ServicePaths,
     config: &str,
     managed_root: Option<&Path>,
-) -> (BTreeSet<u16>, Option<String>) {
+) -> (BTreeSet<u16>, Option<String>, crate::service_conflicts::Bindings) {
+    let mut bindings = crate::service_conflicts::Bindings::default();
     let tcp_port = |value: &str| value.parse::<u16>().ok().filter(|port| *port != 0);
     let address_port = |value: &str| match value.rsplit_once(':') {
         Some((_, port)) => tcp_port(port),
@@ -588,9 +808,16 @@ fn endpoints(
                 None
             } else {
                 let default = if managed_root.is_some() && environment == Environment::Mariadb { 3307 } else { 3306 };
-                job.arg("--port")
-                    .or_else(|| assignment(&sections, "port"))
-                    .map_or(Some(default), tcp_port)
+                let configured = job.arg("--port").or_else(|| assignment(&sections, "port"));
+                if let Some(port) = configured.and_then(tcp_port) {
+                    let bind = job.arg("--bind-address").or_else(|| job.arg("--bind_address"))
+                        .or_else(|| assignment(&sections, "bind-address"))
+                        .or_else(|| assignment(&sections, "bind_address")).unwrap_or("*");
+                    for host in bind.split(',') {
+                        bindings.tcp(host, port);
+                    }
+                }
+                configured.map_or(Some(default), tcp_port)
             }
         }
         Environment::Postgresql => {
@@ -599,70 +826,113 @@ fn endpoints(
                 .as_ref()
                 .and_then(|dir| read_config(&dir.join("postmaster.pid")))
                 .and_then(|pid| pid.lines().nth(3).and_then(tcp_port));
-            runtime_port.or_else(|| {
-                job.arg("-p")
-                    .or_else(|| job.arg("--port"))
-                    .or_else(|| {
-                        job.program_arguments
-                            .windows(2)
-                            .rev()
-                            .find_map(|args| (args[0] == "-c").then_some(&args[1])?.strip_prefix("port="))
-                    })
-                    .or_else(|| assignment(config, "port"))
-                    .map_or(Some(5432), tcp_port)
-            })
+            let overrides = paths.data.as_deref()
+                .and_then(|dir| read_config(&dir.join("postgresql.auto.conf"))).unwrap_or_default();
+            let setting = |name: &str| {
+                job.program_arguments.windows(2).rev().find_map(|args| {
+                    let (key, value) = (args[0] == "-c").then_some(&args[1])?.split_once('=')?;
+                    (key == name).then_some(value)
+                }).or_else(|| assignment(&overrides, name)).or_else(|| assignment(config, name))
+            };
+            let configured = job.arg("-p").or_else(|| job.arg("--port"))
+                .or_else(|| setting("port")).or_else(|| job.var("PGPORT"));
+            if let Some(port) = configured.and_then(tcp_port) {
+                let hosts = job.arg("-h").or_else(|| job.arg("--listen_addresses"))
+                    .or_else(|| setting("listen_addresses")).unwrap_or("localhost");
+                for host in hosts.split(',') {
+                    bindings.tcp(host, port);
+                }
+                if let Some(dirs) = job.arg("-k").or_else(|| setting("unix_socket_directories")) {
+                    for dir in dirs.split(',').map(str::trim).filter(|dir| dir.starts_with('/')) {
+                        bindings.socket(&format!("{dir}/.s.PGSQL.{port}"));
+                    }
+                }
+            }
+            runtime_port.or_else(|| configured.map_or(Some(5432), tcp_port))
         }
         Environment::Redis => {
             socket = job
                 .arg("--unixsocket")
                 .or_else(|| directives(config, "unixsocket").next_back())
                 .map(|value| config_value(value).to_owned());
-            job.arg("--port")
-                .or_else(|| directives(config, "port").next_back())
-                .map_or(Some(6379), tcp_port)
+            let configured = job.arg("--port").or_else(|| directives(config, "port").next_back());
+            let tls = job.arg("--tls-port").or_else(|| directives(config, "tls-port").next_back());
+            let bind = job.arg("--bind").or_else(|| directives(config, "bind").next_back()).unwrap_or("*");
+            for port in [configured, tls].into_iter().flatten().filter_map(tcp_port) {
+                for host in bind.split_whitespace().filter(|host| !host.starts_with('-')) {
+                    bindings.tcp(host, port);
+                }
+            }
+            configured.map_or(Some(6379), tcp_port)
         }
         Environment::Nginx => {
-            for address in directives(config, "listen").filter_map(first_word) {
+            let includes = directives(config, "include").map(config_value);
+            let files = included_sources(paths.config.as_deref(), includes);
+            let sources = std::iter::once(config).chain(files.iter().map(String::as_str));
+            for line in sources.flat_map(|source| directives(source, "listen")) {
+                if line.split_whitespace().any(|word| matches!(word, "udp" | "quic")) {
+                    continue;
+                }
+                let address = match line.as_bytes().first() {
+                    Some(b'"' | b'\'') => line[1..].split(line.as_bytes()[0] as char).next(),
+                    _ => first_word(line),
+                };
+                let Some(address) = address else { continue };
                 if let Some(path) = address.strip_prefix("unix:") {
+                    bindings.socket(path);
                     socket = Some(path.to_owned());
                 } else if let Some(port) = address_port(address) {
+                    bindings.address(address);
                     ports.insert(port);
                 }
             }
             None
         }
         Environment::Php => {
-            let pools = php_pool_sources(paths.config.as_deref(), config);
+            let includes = config.lines().filter_map(|line| assignment(line, "include"));
+            let pools = included_sources(paths.config.as_deref(), includes);
             for source in std::iter::once(config).chain(pools.iter().map(String::as_str)) {
                 for address in source.lines().filter_map(|line| assignment(line, "listen")) {
                     if address.starts_with('/') {
+                        bindings.socket(address);
                         socket = Some(address.to_owned());
                     } else if let Some(port) = address_port(address) {
+                        bindings.address(address);
                         ports.insert(port);
                     }
                 }
             }
             None
         }
-        Environment::Meilisearch => job
-            .arg("--http-addr")
-            .or_else(|| job.var("MEILI_HTTP_ADDR"))
-            .or_else(|| assignment(config, "http_addr"))
-            .map_or(Some(7700), address_port),
-        Environment::Elasticsearch => job
-            .arg("-Ehttp.port")
-            .or_else(|| {
+        Environment::Meilisearch => {
+            let configured = job.arg("--http-addr")
+                .or_else(|| job.var("MEILI_HTTP_ADDR"))
+                .or_else(|| assignment(config, "http_addr"));
+            if let Some(address) = configured {
+                bindings.address(address);
+            }
+            configured.map_or(Some(7700), address_port)
+        }
+        Environment::Elasticsearch => {
+            let configured = job.arg("-Ehttp.port").or_else(|| {
                 config.lines().rev().find_map(|line| {
                     let (name, value) = line.split_once(':')?;
                     (name.trim() == "http.port").then(|| config_value(value))
                 })
-            })
-            .and_then(|value| tcp_port(value).or_else(|| value.split('-').next().and_then(tcp_port)))
-            .or(managed_root.is_some().then_some(9200)),
+            });
+            if let (Some(port), Some(host)) = (configured.and_then(tcp_port), job.arg("-Ehttp.host")) {
+                bindings.tcp(host, port);
+            }
+            configured.and_then(|value| tcp_port(value).or_else(|| value.split('-').next().and_then(tcp_port)))
+                .or(managed_root.is_some().then_some(9200))
+        }
         _ => None,
     };
     ports.extend(port);
-    (ports, socket)
+    if let Some(path) = &socket {
+        bindings.socket(path);
+    }
+    (ports, socket, bindings)
 }
 
 fn config_lines(config: &str, sections: &[&str]) -> String {
@@ -679,26 +949,80 @@ fn config_lines(config: &str, sections: &[&str]) -> String {
     selected
 }
 
-fn php_pool_sources(path: Option<&Path>, config: &str) -> Vec<String> {
+fn included_sources<'a>(path: Option<&Path>, includes: impl Iterator<Item = &'a str>) -> Vec<String> {
     let Some(parent) = path.and_then(Path::parent) else {
         return Vec::new();
     };
     let mut sources = Vec::new();
-    for include in config.lines().filter_map(|line| assignment(line, "include")) {
-        if let Some(directory) = include.strip_suffix("/*.conf") {
-            if let Ok(entries) = parent.join(directory).read_dir() {
-                let paths = entries
-                    .take(64)
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "conf"));
-                sources.extend(paths.filter_map(|path| read_config(&path)));
-            }
-        } else if let Some(source) = read_config(&parent.join(include)) {
+    for include in includes.take(64) {
+        if sources.len() == 64 {
+            break;
+        }
+        let file = parent.join(include);
+        if let Some(pattern @ ("*.conf" | "*")) = file.file_name().and_then(|name| name.to_str()) {
+            let Some(entries) = file.parent().and_then(|dir| dir.read_dir().ok()) else { continue };
+            let paths = entries.take(128).flatten()
+                .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+                .map(|entry| entry.path())
+                .filter(|path| pattern == "*" || path.extension().is_some_and(|ext| ext == "conf"));
+            let remaining = 64 - sources.len();
+            sources.extend(paths.filter_map(|path| read_config(&path)).take(remaining));
+        } else if let Some(source) = read_config(&file) {
             sources.push(source);
         }
     }
     sources
+}
+
+#[cfg(test)]
+mod service_binding_tests {
+    use super::*;
+    use crate::service_conflicts::Bindings;
+
+    fn parsed(environment: Environment, args: &[&str], file: &Path, config: &str) -> Bindings {
+        let job = LaunchJob {
+            program_arguments: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ..LaunchJob::default()
+        };
+        let paths = ServicePaths {
+            executable: PathBuf::new(), config: Some(file.to_owned()),
+            data: None, php_ini: None, initial_credentials: false,
+        };
+        endpoints(environment, &job, &paths, config, None).2
+    }
+
+    #[test]
+    fn does_not_block_on_defaults_disabled_listeners_or_port_ranges() {
+        let config = Path::new("config");
+        for environment in [Environment::Redis, Environment::Mysql, Environment::Postgresql] {
+            assert_eq!(parsed(environment, &[], config, ""), Bindings::default());
+        }
+        let ranges = parsed(Environment::Elasticsearch, &["-Ehttp.host=127.0.0.1"], config, "http.port: 9200-9300");
+        assert_eq!(ranges, Bindings::default());
+        let disabled = parsed(Environment::Redis, &["--port", "0"], config, "port 6379");
+        assert_eq!(disabled, Bindings::default());
+        let mut expected = Bindings::default();
+        expected.socket("/tmp/my service.sock");
+        let socket = parsed(Environment::Mysql, &["--socket=/tmp/my service.sock"], config,
+            "[mysqld]\nskip-networking\nport=3306\nsocket=/tmp/old.sock");
+        assert_eq!(socket, expected);
+    }
+
+    #[test]
+    fn inspects_nginx_includes_and_all_fpm_pools() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("test.conf"), "server { listen [::1]:8080; listen 8443 quic; }")?;
+        let config = root.path().join("nginx.conf");
+        let nginx = parsed(Environment::Nginx, &[], &config, "http { include *.conf; }");
+        let mut expected = Bindings::default();
+        expected.tcp("::1", 8080);
+        assert_eq!(nginx, expected);
+        fs::write(root.path().join("test.conf"), "[pool]\nlisten = /tmp/pool.sock\n")?;
+        let fpm = parsed(Environment::Php, &[], &config, "include=*.conf\n[www]\nlisten=[::1]:8080\n");
+        expected.socket("/tmp/pool.sock");
+        assert_eq!(fpm, expected);
+        Ok(())
+    }
 }
 
 fn listeners(port: u16) -> Result<String> {

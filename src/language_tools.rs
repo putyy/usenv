@@ -1,14 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::brew::{Brew, Environment, is_executable};
+use crate::brew::{Brew, Environment, Formula, is_executable};
 use crate::command;
 use crate::runtimes::{Mise, MiseTool, home_directory, valid_mise_version};
 
@@ -134,9 +136,22 @@ impl ToolRuntime {
 
 #[derive(Clone, Debug)]
 pub struct NpmInfo {
-    pub version: String,
-    pub prefix: PathBuf,
+    pub selection: Arc<NpmSelection>,
     pub packages: Vec<NpmPackage>,
+}
+
+// Retain what the user saw, including the aliases' resolved destinations,
+// until the queued task actually has permission to modify the global tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpmSelection {
+    target: ToolRuntime,
+    node: PathBuf,
+    npm: PathBuf,
+    pub npm_version: String,
+    modules: PathBuf,
+    pub node_version: String,
+    pub prefix: PathBuf,
+    pub warning: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +186,11 @@ impl<'a> Npm<'a> {
         target: &ToolRuntime,
     ) -> Result<Self> {
         let node = target.executable(brew, runtimes, Environment::Node, "node")?;
+        Self::for_node(mise, target, &node)
+    }
+
+    fn for_node(mise: Option<&'a Mise>, target: &ToolRuntime, node: &Path) -> Result<Self> {
+        ensure!(node.is_absolute() && is_executable(node), "无法定位所选 Node.js");
         let bin = node.parent().context("无法识别该 Node.js 的安装目录")?;
         let executable = bin.join("npm");
         ensure!(is_executable(&executable), "该 Node.js 版本没有可用的 npm");
@@ -190,9 +210,13 @@ impl<'a> Npm<'a> {
     }
 
     fn command(&self, args: &[&str], offline: bool) -> Result<Command> {
+        self.command_for(&self.executable, args, offline)
+    }
+
+    fn command_for(&self, program: &Path, args: &[&str], offline: bool) -> Result<Command> {
         let mut command = if let Some((mise, tool)) = &self.mise {
             let mut command = mise.command(&["exec", tool, "--"], offline);
-            command.arg(&self.executable);
+            command.arg(program);
             command
         } else {
             let path = env::join_paths(
@@ -202,7 +226,7 @@ impl<'a> Npm<'a> {
                 ),
             )
             .context("无法为该 npm 版本设置 PATH")?;
-            let mut command = Command::new(&self.executable);
+            let mut command = Command::new(program);
             command.env("PATH", path);
             command
         };
@@ -210,41 +234,152 @@ impl<'a> Npm<'a> {
             .current_dir(&self.home)
             .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
             .args(args);
+        if offline {
+            command.env("NPM_CONFIG_OFFLINE", "true");
+        }
         Ok(command)
     }
 
     fn version(&self) -> Result<String> {
-        let output = command::output(self.command(&["--version"], true)?, "读取 npm 版本", None)?;
+        let output = command::output_with_timeout(
+            self.command(&["--version"], true)?, "读取 npm 版本", None, Duration::from_secs(5),
+        )?;
         let version = output.trim();
         ensure!(!version.is_empty(), "npm 未返回版本号");
         Ok(version.to_owned())
     }
 
-    fn prefix(&self) -> Result<PathBuf> {
-        let output = command::output(
+    fn prefix(&self, timeout: Duration) -> Result<PathBuf> {
+        let output = command::output_with_timeout(
             self.command(&["prefix", "--global"], true)?,
             "读取 npm 全局安装前缀",
             None,
+            timeout,
         )?;
-        let prefix = PathBuf::from(output.trim());
-        ensure!(prefix.is_absolute(), "npm 未返回有效的全局安装前缀");
-        Ok(prefix)
+        normalized_prefix(Path::new(output.trim_end_matches(['\r', '\n'])))
     }
+
+    fn selection(
+        &self,
+        mise: Option<&Mise>,
+        runtimes: &[MiseTool],
+        formulae: &[Formula],
+        target: &ToolRuntime,
+    ) -> Result<NpmSelection> {
+        // npm's env shebang resolves node via PATH. Check that the selected
+        // Homebrew or Mise environment actually runs the expected executable.
+        let output = command::output_with_timeout(
+            self.command_for(Path::new("node"), &["-p", "JSON.stringify([process.execPath,process.versions.node])"], true)?,
+            "核对 Node.js 运行环境", None, Duration::from_secs(5),
+        )?;
+        let (node, node_version): (PathBuf, String) = serde_json::from_str(output.trim())
+            .context("无法识别 Node.js 版本和路径")?;
+        ensure!(node.is_absolute() && !node_version.is_empty(), "Node.js 未返回有效的版本与可执行路径");
+        let node = node.canonicalize()?;
+        ensure!(node == self.bin.join("node").canonicalize()?,
+            "npm 使用的 Node.js 与所选版本不一致，请刷新后重试");
+        let prefix = self.prefix(Duration::from_secs(5))?;
+        let modules = normalized_prefix(&prefix.join("lib/node_modules"))?;
+        let mut shared = BTreeSet::new();
+        let mut unknown = BTreeSet::new();
+        for (other, path) in global_prefixes(mise, runtimes, formulae, Some(target)) {
+            let name = match other {
+                ToolRuntime::Brew(formula) => format!("Homebrew {formula}"),
+                ToolRuntime::Mise { name, version } => format!("Mise {name}@{version}"),
+            };
+            match path.and_then(|dir| normalized_prefix(&dir.join("lib/node_modules")).ok()) {
+                Some(dir) if dir == modules => { shared.insert(name); }
+                None => { unknown.insert(name); }
+                _ => (),
+            }
+        }
+        let mut warnings = Vec::new();
+        if !shared.is_empty() {
+            warnings.push(format!("与 {} 共用全局目录，安装或卸载将同时影响这些版本",
+                shared.into_iter().collect::<Vec<_>>().join("、")));
+        }
+        if !unknown.is_empty() {
+            warnings.push(format!("无法确认 {} 是否共用此目录",
+                unknown.into_iter().collect::<Vec<_>>().join("、")));
+        }
+        Ok(NpmSelection {
+            target: target.clone(), node, node_version, prefix, modules,
+            npm: self.executable.canonicalize()?, npm_version: self.version()?,
+            warning: (!warnings.is_empty()).then(|| warnings.join("。")),
+        })
+    }
+}
+
+// An npm prefix may not exist until the first installation. Resolve its
+// existing ancestors so aliases still compare equal before that first write.
+fn normalized_prefix(prefix: &Path) -> Result<PathBuf> {
+    ensure!(prefix.is_absolute() && !prefix.as_os_str().as_encoded_bytes().contains(&b'\n'),
+        "npm 未返回有效的全局安装前缀");
+    for ancestor in prefix.ancestors() {
+        if ancestor.try_exists()? {
+            ensure!(ancestor.is_dir(), "{} 不是目录", ancestor.display());
+            let suffix = prefix.strip_prefix(ancestor)?;
+            ensure!(suffix.components().all(|part| matches!(part, std::path::Component::Normal(_))),
+                "无法确定 npm 全局安装前缀");
+            let mut resolved = ancestor.canonicalize()?;
+            if !suffix.as_os_str().is_empty() {
+                resolved.push(suffix);
+            }
+            return Ok(resolved);
+        }
+        ensure!(ancestor.symlink_metadata().is_err(), "npm 全局安装路径中有失效的符号链接");
+    }
+    bail!("无法定位 npm 全局安装目录")
+}
+
+fn global_prefixes(
+    mise: Option<&Mise>,
+    runtimes: &[MiseTool],
+    formulae: &[Formula],
+    exclude: Option<&ToolRuntime>,
+) -> Vec<(ToolRuntime, Option<PathBuf>)> {
+    let brew = formulae.iter()
+        .filter(|formula| formula.environment == Environment::Node && !formula.installed_versions.is_empty())
+        .map(|formula| (
+            ToolRuntime::Brew(formula.name.clone()),
+            formula.install_path.as_ref().map(|root| root.join("bin/node")),
+        ));
+    let managed = runtimes.iter().filter(|tool| tool.environment == Environment::Node)
+        .map(|tool| (
+            ToolRuntime::Mise { name: tool.name.clone(), version: tool.version.clone() },
+            tool.executable.clone(),
+        ));
+    let deadline = Instant::now() + Duration::from_secs(6);
+    brew.chain(managed)
+        .filter(|(target, _)| Some(target) != exclude)
+        .map(|(target, node)| {
+            let prefix = node.and_then(|node| {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                Npm::for_node(mise, &target, &node).ok()?
+                    .prefix(remaining.min(Duration::from_secs(3))).ok()
+            });
+            (target, prefix)
+        }).collect()
+}
+
+pub(crate) fn npm_prefixes(mise: Option<&Mise>, runtimes: &[MiseTool], formulae: &[Formula]) -> Vec<PathBuf> {
+    global_prefixes(mise, runtimes, formulae, None).into_iter()
+        .filter_map(|(_, prefix)| prefix).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 pub fn npm_info(
     brew: Option<&Brew>,
     mise: Option<&Mise>,
     runtimes: &[MiseTool],
+    formulae: &[Formula],
     target: &ToolRuntime,
 ) -> Result<NpmInfo> {
     let npm = Npm::resolve(brew, mise, runtimes, target)?;
-    let version = npm.version()?;
-    let prefix = npm.prefix()?;
-    let listing = command::output(
-        npm.command(&["ls", "--global", "--depth=0", "--json"], true)?,
-        "读取 npm 全局包",
-        None,
+    let selection = npm.selection(mise, runtimes, formulae, target)?;
+    let mut list = npm.command(&["ls", "--global", "--depth=0", "--json", "--prefix"], true)?;
+    list.arg(&selection.prefix);
+    let listing = command::output_with_timeout(
+        list, "读取 npm 全局包", None, Duration::from_secs(15),
     )?;
     let listing: NpmListing = serde_json::from_str(&listing).context("无法读取 npm 全局包列表")?;
     let packages = listing
@@ -257,8 +392,7 @@ pub fn npm_info(
         })
         .collect();
     Ok(NpmInfo {
-        version,
-        prefix,
+        selection: Arc::new(selection),
         packages,
     })
 }
@@ -267,7 +401,9 @@ pub fn npm_change(
     brew: Option<&Brew>,
     mise: Option<&Mise>,
     runtimes: &[MiseTool],
+    formulae: &[Formula],
     target: &ToolRuntime,
+    expected: &NpmSelection,
     package: &str,
     install: bool,
     proxy: Option<&str>,
@@ -276,24 +412,29 @@ pub fn npm_change(
     let (name, version) = npm_package_spec(package.trim())?;
     ensure!(!protected_npm_package(name), "请通过 Node.js 管理随附的 {name}");
     let npm = Npm::resolve(brew, mise, runtimes, target)?;
-    let prefix = npm.prefix()?;
-    let (operation, process) = if install {
+    let selection = npm.selection(mise, runtimes, formulae, target)?;
+    ensure!(&selection == expected,
+        "Node.js 版本、npm 路径或全局目录共享情况已改变，请刷新后重新确认");
+    // Pin only this invocation. Updating the user's npmrc would also affect
+    // their terminal and other Node versions.
+    let (operation, spec, args) = if install {
         let spec = format!("{name}@{}", version.unwrap_or("latest"));
         (
             format!("安装 npm 全局包 {spec}"),
-            npm.command(&["install", "--global", "--foreground-scripts", "--", &spec], false)?,
+            spec,
+            &["install", "--global", "--foreground-scripts", "--prefix"][..],
         )
     } else {
         ensure!(version.is_none(), "卸载 npm 全局包时只需提供包名");
-        (
-            format!("卸载 npm 全局包 {name}"),
-            npm.command(&["uninstall", "--global", "--", name], false)?,
-        )
+        (format!("卸载 npm 全局包 {name}"), name.to_owned(), &["uninstall", "--global", "--prefix"][..])
     };
+    let mut process = npm.command(args, false)?;
+    process.arg(&selection.prefix).arg("--").arg(spec);
+    log(&format!("Node.js {} · npm 全局目录 {}", selection.node_version, selection.prefix.display()));
     stream_install(process, &operation, proxy, log, || {
         format!(
             "无法写入 npm 全局安装位置 {}。请在终端检查目录权限或配置可写的 npm 全局路径，再重试",
-            prefix.display()
+            selection.prefix.display()
         )
     })
 }
@@ -515,4 +656,91 @@ fn stream_install(
             error
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn npm_resolves_aliases_even_before_the_first_install() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let alias = root.path().join("alias");
+        symlink(root.path(), &alias)?;
+        assert_eq!(normalized_prefix(&alias.join("new prefix"))?,
+            normalized_prefix(&root.path().join("new prefix"))?);
+        assert!(normalized_prefix(Path::new("relative")).is_err());
+        symlink(root.path().join("missing"), root.path().join("broken"))?;
+        assert!(normalized_prefix(&root.path().join("broken/global")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn npm_rechecks_the_selected_version_prefix_and_shared_installations() -> Result<()> {
+        let temp = tempfile::Builder::new().prefix("usenv npm ").tempdir()?;
+        let root = temp.path();
+        let script = |path: &Path, commands: &str| -> Result<()> {
+            fs::write(path, format!("#!/bin/sh\nset -eu\n{commands}\n"))?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        };
+        let bin = root.join("bin");
+        let other = root.join("brew");
+        let prefix = root.join("global packages");
+        fs::create_dir_all(&prefix)?;
+        symlink(&prefix, root.join("alias"))?;
+        let brew_bin = other.join("bin");
+        for directory in [&bin, &brew_bin] {
+            fs::create_dir_all(directory)?;
+            script(&directory.join("node"), r#"printf '["%s","%s"]\n' "$0" "$(cat "${0%/*}/version")""#)?;
+            script(&directory.join("npm"), r#"
+                case "$1" in
+                    --version) echo 11.0.0 ;;
+                    prefix) cat "${0%/*}/prefix" ;;
+                    ls) echo '{"dependencies":{}}' ;;
+                    *) printf '%s\n' "$@" > "${0%/*}/write" ;;
+                esac
+            "#)?;
+        }
+        script(&root.join("mise"), r#"
+            [ "$1" = exec ] && [ "$2" = node@24.1.0 ] && [ "$3" = -- ] || exit 1
+            shift 3
+            export PATH="${0%/*}/bin:/usr/bin:/bin"
+            exec "$@"
+        "#)?;
+        fs::write(bin.join("version"), "24.1.0")?;
+        fs::write(bin.join("prefix"), prefix.as_os_str().as_encoded_bytes())?;
+        fs::write(brew_bin.join("prefix"), root.join("alias").as_os_str().as_encoded_bytes())?;
+        let mise = Mise::for_test(root);
+        let target = ToolRuntime::Mise { name: "node".into(), version: "24.1.0".into() };
+        let tools = [MiseTool {
+            environment: Environment::Node, name: "node".into(), version: "24.1.0".into(),
+            install_path: Some(root.to_owned()), executable: Some(bin.join("node")),
+            active: None, cargo_executable: None,
+        }];
+        let formulae = [Formula {
+            environment: Environment::Node, name: "node@22".into(), version: None,
+            install_path: Some(other), installed_versions: vec!["22.1.0".into()], installable: false,
+        }];
+        let info = npm_info(None, Some(&mise), &tools, &formulae, &target)?;
+        assert_eq!(info.selection.node_version, "24.1.0");
+        assert!(info.selection.warning.as_deref().unwrap().contains("node@22"));
+        let change = || npm_change(None, Some(&mise), &tools, &formulae, &target,
+            &info.selection, "example", false, None, &|_| {});
+        fs::write(brew_bin.join("prefix"), root.as_os_str().as_encoded_bytes())?;
+        assert!(change().is_err());
+        fs::write(brew_bin.join("prefix"), prefix.as_os_str().as_encoded_bytes())?;
+        fs::write(bin.join("version"), "24.2.0")?;
+        assert!(change().is_err());
+        fs::write(bin.join("version"), "24.1.0")?;
+        fs::write(bin.join("prefix"), root.as_os_str().as_encoded_bytes())?;
+        assert!(change().is_err());
+        assert!(!bin.join("write").exists());
+        fs::write(bin.join("prefix"), prefix.as_os_str().as_encoded_bytes())?;
+        change()?;
+        assert_eq!(fs::read_to_string(bin.join("write"))?,
+            format!("uninstall\n--global\n--prefix\n{}\n--\nexample\n", prefix.canonicalize()?.display()));
+        Ok(())
+    }
 }

@@ -9,12 +9,26 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 
 use crate::brew::Environment;
+use crate::command;
 use crate::config::{self, ServicePaths};
+use crate::data_compatibility;
 use crate::settings::atomic_write;
 
+const EMPTY_PHP_INI: &[u8] = b"; usenv PHP-FPM configuration\n";
+const PHP_FPM_CONFIG: &str = concat!(
+    "[global]\n",
+    "error_log = logs/php-fpm-error.log\n",
+    "\n[www]\n",
+    "listen = 127.0.0.1:9000\n",
+    "pm = ondemand\n",
+    "pm.max_children = 5\n",
+);
+
+#[derive(Clone)]
 pub struct Instance {
     root: PathBuf,
     environment: Environment,
+    loaded_php_executable: Option<PathBuf>,
 }
 
 impl Instance {
@@ -25,11 +39,64 @@ impl Instance {
         Ok(Self {
             root: directory.join(formula),
             environment,
+            loaded_php_executable: None,
         })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    // Homebrew's unversioned php formula may change branches on upgrade.
+    pub(crate) fn for_installation(&self, opt: &Path) -> Result<Self> {
+        let mut instance = self.clone();
+        if self.environment == Environment::Php && self.root.ends_with("php") {
+            let version = php_config(opt, "--version")?;
+            let branch = php_branch(&version).context("无法识别 PHP 主次版本")?;
+            instance.root.push(branch);
+            if let Ok(metadata) = fs::symlink_metadata(&instance.root) {
+                ensure!(metadata.is_dir(), "{} 不是独立目录", instance.root.display());
+            }
+        }
+        Ok(instance)
+    }
+
+    pub(crate) fn loaded_php(mut self, paths: &ServicePaths) -> Result<Self> {
+        let root = paths.config.as_deref().and_then(Path::parent)
+            .context("无法识别当前 PHP-FPM 实例目录")?;
+        let versioned = root.parent() == Some(self.root.as_path())
+            && root.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                php_branch(name).as_deref() == Some(name)
+            });
+        ensure!(
+            (root == self.root.as_path() || versioned)
+                && paths.config.as_ref() == Some(&root.join("php-fpm.conf"))
+                && paths.php_ini.as_ref() == Some(&root.join("php.ini")),
+            "当前 PHP-FPM 启动项没有使用预期的独立配置，请检查服务路径"
+        );
+        self.root = root.to_owned();
+        self.loaded_php_executable = Some(paths.executable.clone());
+        Ok(self)
+    }
+
+    pub fn legacy_php_directory(&self) -> Option<&Path> {
+        let parent = self.root.parent()?;
+        if self.environment != Environment::Php || !parent.ends_with("php") {
+            return None;
+        }
+        [("php.ini", EMPTY_PHP_INI), ("php-fpm.conf", PHP_FPM_CONFIG.as_bytes())]
+            .into_iter()
+            .any(|(name, template)| {
+                let path = parent.join(name);
+                match read_regular_config(&path) {
+                    Ok(Some(bytes)) => {
+                        bytes != template && read_regular_config(&self.root.join(name)).ok().flatten() != Some(bytes)
+                    }
+                    Ok(None) => false,
+                    Err(_) => true,
+                }
+            })
+            .then_some(parent)
     }
 
     pub fn config(&self) -> PathBuf {
@@ -63,28 +130,95 @@ impl Instance {
             Environment::Meilisearch => ("bin/meilisearch", Some("data.ms")),
             _ => unreachable!(),
         };
+        let mut executable = opt.join(binary);
+        // A job registered for login must not follow opt/php to a new branch
+        // while retaining the previous branch's configuration.
+        if let Some(loaded) = &self.loaded_php_executable {
+            executable = loaded.clone();
+        } else if self.environment == Environment::Php
+            && self.root.parent().is_some_and(|parent| parent.ends_with("php"))
+            && let Some(branch) = self.root.file_name().and_then(|name| name.to_str())
+            && let Ok(actual) = executable.canonicalize()
+        {
+            let alias = opt.with_file_name(format!("php@{branch}")).join(binary);
+            executable = if alias.canonicalize().is_ok_and(|path| path == actual) {
+                alias
+            } else {
+                actual
+            };
+        }
+        let config = self.config();
+        let mut data = data.map(|subdir| self.root.join(subdir));
+        if self.environment == Environment::Meilisearch
+            && let Some(value) = config::config_setting(Some(&config), "db_path", "=")
+        {
+            data = Some(self.root.join(value));
+        }
         ServicePaths {
-            executable: opt.join(binary),
-            config: Some(self.config()),
-            data: data.map(|subdir| self.root.join(subdir)),
+            executable,
+            config: Some(config),
+            data,
             php_ini: (self.environment == Environment::Php).then(|| self.root.join("php.ini")),
             initial_credentials: self.credentials().is_some_and(|path| path.is_file()),
         }
     }
 
-    pub fn prepare_php_ini(&self, opt: &Path) -> Result<PathBuf> {
+    pub fn check_data_version(&self, opt: &Path) -> Result<Option<String>> {
+        data_compatibility::check(self.environment, &self.paths(opt))
+    }
+
+    // Old unversioned jobs usually used opt/php, which follows Homebrew upgrades.
+    // Copy files only when the original PHP ABI or a pinned executable identifies the branch.
+    fn seed_legacy_php(&self, opt: &Path) -> Result<()> {
+        let ini = self.root.join("php.ini");
+        if ini.try_exists()? || self.config().try_exists()? {
+            return Ok(());
+        }
+        let Some(parent) = self.legacy_php_directory() else { return Ok(()) };
+        let (Ok(legacy_ini), Ok(legacy_fpm)) = (
+            read_regular_config(&parent.join("php.ini")),
+            read_regular_config(&parent.join("php-fpm.conf")),
+        ) else {
+            return Ok(());
+        };
+        let matches_abi = legacy_ini.as_deref().and_then(php_extension_api).map(|api| {
+            php_config(opt, "--extension-dir").is_ok_and(|dir| {
+                Path::new(dir.trim()).file_name().is_some_and(|name| name == api)
+            })
+        });
+        let matches_branch = legacy_php_branch(parent).map(|branch| self.root.ends_with(branch));
+        if matches_abi == Some(false) || matches_branch == Some(false)
+            || (matches_abi.is_none() && matches_branch.is_none())
+        {
+            return Ok(());
+        }
+        if let Some(bytes) = legacy_ini.filter(|bytes| bytes.as_slice() != EMPTY_PHP_INI) {
+            create_config(&ini, &bytes)?;
+        }
+        if let Some(bytes) = legacy_fpm {
+            create_config(&self.config(), &bytes)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_php_ini(&self, opt: &Path) -> Result<PathBuf> {
         let path = self.root.join("php.ini");
-        match fs::symlink_metadata(&path) {
-            Ok(_) => require_file(&path)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let bytes = match config::php_loaded_ini(&opt.join("bin"))? {
-                    Some(source) => fs::read(&source)
-                        .with_context(|| format!("无法读取 {}", source.display()))?,
-                    None => b"; usenv PHP-FPM configuration\n".to_vec(),
-                };
-                atomic_write(&path, &bytes)?;
-            }
-            Err(error) => return Err(error.into()),
+        let previous = read_regular_config(&path)?;
+        if previous.as_deref().is_some_and(|bytes| bytes != EMPTY_PHP_INI) {
+            return Ok(path);
+        }
+        let source = config::php_default_ini(&opt.join("bin"))?
+            .context("该 PHP 版本没有加载 php.ini，无法初始化独立 PHP-FPM 配置")?;
+        let bytes = fs::read(&source)
+            .with_context(|| format!("无法读取 {}", source.display()))?;
+        ensure!(
+            read_regular_config(&path)? == previous,
+            "独立 PHP-FPM 配置已被修改，请重新打开"
+        );
+        if previous.is_some() {
+            atomic_write(&path, &bytes)?;
+        } else {
+            create_config(&path, &bytes)?;
         }
         Ok(path)
     }
@@ -110,6 +244,7 @@ impl Instance {
             Environment::Meilisearch => (),
             Environment::Nginx => fs::create_dir_all(self.root.join("www"))?,
             Environment::Php => {
+                self.seed_legacy_php(opt)?;
                 self.prepare_php_ini(opt)?;
             }
             _ => unreachable!(),
@@ -143,14 +278,7 @@ impl Instance {
                 "    }\n",
                 "}\n",
             ),
-            Environment::Php => concat!(
-                "[global]\n",
-                "error_log = logs/php-fpm-error.log\n",
-                "\n[www]\n",
-                "listen = 127.0.0.1:9000\n",
-                "pm = ondemand\n",
-                "pm.max_children = 5\n",
-            ),
+            Environment::Php => PHP_FPM_CONFIG,
             Environment::Postgresql => {
                 ensure!(
                     self.config().is_file(),
@@ -165,7 +293,11 @@ impl Instance {
         match fs::symlink_metadata(&path) {
             Ok(_) => ensure!(path.is_file(), "{} 不是配置文件", path.display()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                atomic_write(&path, template.as_bytes())?;
+                if self.environment == Environment::Php {
+                    create_config(&path, template.as_bytes())?;
+                } else {
+                    atomic_write(&path, template.as_bytes())?;
+                }
             }
             Err(error) => return Err(error.into()),
         }
@@ -333,7 +465,7 @@ impl Instance {
             OpenOptions::new()
                 .append(true)
                 .open(config)?
-                .write_all(b"\nlisten_addresses = 'localhost'\nunix_socket_directories = ''\n")?;
+                .write_all(b"\nlisten_addresses = 'localhost'\nport = 5432\nunix_socket_directories = ''\n")?;
             atomic_write(
                 &cluster.join("initial-password.txt"),
                 format!(
@@ -391,6 +523,66 @@ impl Instance {
             _ => unreachable!(),
         }
     }
+}
+
+fn php_config(opt: &Path, option: &str) -> Result<String> {
+    let mut query = Command::new(opt.join("bin/php-config"));
+    query.arg(option);
+    command::output(query, "读取 PHP 构建信息", None)
+}
+
+fn php_branch(version: &str) -> Option<String> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some(format!("{major}.{minor}"))
+}
+
+fn legacy_php_branch(directory: &Path) -> Option<String> {
+    let plist = directory.join("service.plist");
+    if !plist.is_file() {
+        return None;
+    }
+    let mut query = Command::new("/usr/bin/plutil");
+    query.args(["-extract", "ProgramArguments.0", "raw", "-o", "-", "--"]).arg(plist);
+    let program = command::output(query, "读取旧版 PHP-FPM 程序路径", None).ok()?;
+    let installation = Path::new(program.trim()).parent()?.parent()?;
+    let name = installation.file_name()?.to_str()?;
+    let version = name.strip_prefix("php@").or_else(|| {
+        installation.parent()?.ends_with("Cellar/php").then_some(name)
+    })?;
+    php_branch(version)
+}
+
+fn php_extension_api(ini: &[u8]) -> Option<&str> {
+    let dir = std::str::from_utf8(ini).ok()?.lines().rev().find_map(|line| {
+        let (name, value) = line.split_once('=')?;
+        (name.trim() == "extension_dir").then_some(value)
+    })?;
+    let dir = Path::new(dir.split(';').next()?.trim().trim_matches(['"', '\'']));
+    let api = dir.file_name()?.to_str()?;
+    (dir.is_absolute() && api.len() == 8 && api.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(api)
+}
+
+fn read_regular_config(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(metadata.is_file(), "{} 不是普通配置文件", path.display());
+            Ok(Some(fs::read(path)?))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn create_config(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("缺少配置目录")?)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path)
+        .with_context(|| format!("无法新建配置文件 {}", path.display()))?;
+    Ok(())
 }
 
 pub(crate) fn write_launch_job(plist: &Path, job: &serde_json::Value) -> Result<()> {

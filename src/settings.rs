@@ -137,6 +137,10 @@ impl SettingsStore {
         self.data_dir.join("services")
     }
 
+    pub(crate) fn history_file(&self) -> PathBuf {
+        self.data_dir.join("recent-logs.json")
+    }
+
     pub fn shell_file(&self, file: ShellFile) -> PathBuf {
         self.zshrc.with_file_name(file.name())
     }

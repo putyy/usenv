@@ -4,13 +4,14 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::brew::{Environment, is_executable};
-use crate::command;
+use crate::{command, flutter_archives, meili_assets, mise_compatibility, mise_hints};
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct MiseTool {
@@ -21,6 +22,69 @@ pub struct MiseTool {
     pub executable: Option<PathBuf>,
     pub cargo_executable: Option<PathBuf>,
     pub active: Option<bool>,
+}
+
+pub(crate) struct MiseCatalogData {
+    pub versions: Vec<String>,
+    environment: Environment,
+    unavailable: BTreeSet<String>,
+    checked_at: Instant,
+}
+
+impl MiseCatalogData {
+    fn from_listing(
+        environment: Environment,
+        mise_version: Option<&str>,
+        output: &str,
+        status: BTreeMap<String, bool>,
+    ) -> Result<Self> {
+        let mut catalog = Self {
+            versions: Vec::new(),
+            environment,
+            unavailable: status.into_iter().filter_map(|(version, found)| (!found).then_some(version)).collect(),
+            checked_at: Instant::now(),
+        };
+        let mut seen = BTreeSet::new();
+        for version in output.lines().map(str::trim) {
+            if valid_mise_version(version) && seen.insert(version)
+                && Mise::install_restriction(environment, version, mise_version).is_none()
+                && catalog.restriction(version).is_none()
+            {
+                catalog.versions.push(version.to_owned());
+            }
+        }
+        ensure!(!seen.is_empty(), "Mise 未返回可安装版本");
+        catalog.versions.sort_by_cached_key(|version| {
+            let number = version.strip_prefix('v').unwrap_or(version);
+            (Reverse(version_numbers(Some(number))), version.contains('-'))
+        });
+        Ok(catalog)
+    }
+
+    pub fn restriction(&self, version: &str) -> Option<&'static str> {
+        if self.unavailable.is_empty() || self.checked_at.elapsed() >= Duration::from_secs(5 * 60) {
+            return None;
+        }
+        let key = archive_key(self.environment, version)?;
+        self.unavailable.contains(key).then(|| missing_archive_reason(self.environment))
+    }
+}
+
+fn missing_archive_reason(environment: Environment) -> &'static str {
+    match environment {
+        Environment::Flutter => "Flutter 稳定版清单中没有适用于当前 Mac 架构的安装包，请选择其他版本。",
+        Environment::Meilisearch => "此 Meilisearch 版本未发布适用于当前 Mac 架构的社区版安装包，请选择其他版本。",
+        _ => "当前平台没有对应的安装包，请选择其他版本。",
+    }
+}
+
+// Only compare exact releases. Mise resolves channels and version prefixes.
+fn archive_key(environment: Environment, version: &str) -> Option<&str> {
+    match environment {
+        Environment::Flutter => flutter_archives::number(version),
+        Environment::Meilisearch => meili_assets::exact_version(version),
+        _ => None,
+    }
 }
 
 pub(crate) fn home_directory() -> Option<PathBuf> {
@@ -117,31 +181,62 @@ impl Mise {
         mise_binary(environment).is_some()
     }
 
+    pub fn install_restriction(
+        environment: Environment,
+        version: &str,
+        mise_version: Option<&str>,
+    ) -> Option<&'static str> {
+        mise_compatibility::restriction(environment, version, mise_version)
+    }
+
+    fn platform_version(&self, environment: Environment) -> Option<String> {
+        match environment {
+            Environment::Mysql | Environment::Go | Environment::Rust | Environment::Node
+            | Environment::Elasticsearch | Environment::Flutter | Environment::Meilisearch => self.version().ok(),
+            _ => None,
+        }
+    }
+
+    // Only the GitHub selector embeds an architecture in the tool name.
+    fn installed_target(&self, environment: Environment) -> Option<bool> {
+        if environment != Environment::Meilisearch {
+            return None;
+        }
+        mise_compatibility::target_arm64(self.version().ok().as_deref())
+    }
+
+    fn flutter_uses_official_archives(&self) -> bool {
+        self.run(&["tool", "flutter", "--backend"], true, None)
+            .is_ok_and(|backend| backend.trim() == "http:flutter")
+    }
+
+    fn archives(
+        &self,
+        environment: Environment,
+        arm64: Option<bool>,
+        proxy: Option<&str>,
+    ) -> BTreeMap<String, bool> {
+        let Some(arm64) = arm64 else { return BTreeMap::new() };
+        match environment {
+            Environment::Flutter if self.flutter_uses_official_archives() => flutter_archives::available(arm64, proxy),
+            Environment::Meilisearch => meili_assets::available(arm64, proxy),
+            _ => BTreeMap::new(),
+        }
+    }
+
     pub fn available_versions(
         &self,
         environment: Environment,
         proxy: Option<&str>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<MiseCatalogData> {
         ensure!(Self::supports(environment), "该环境暂不支持 Mise");
-        let selector = tool_selector(mise_install_name(environment));
+        let mise_version = self.platform_version(environment);
+        let arm64 = mise_compatibility::target_arm64(mise_version.as_deref());
+        let selector = target_selector(mise_install_name(environment), arm64);
         let result = self.run(&["ls-remote", &selector], false, proxy);
         let output = self.with_backend_hint(environment, result)?;
-        let mut seen = BTreeSet::new();
-        let mut versions: Vec<_> = output
-            .lines()
-            .map(str::trim)
-            .filter(|version| valid_mise_version(version) && seen.insert(*version))
-            .map(str::to_owned)
-            .collect();
-        ensure!(!versions.is_empty(), "Mise 未返回可安装版本");
-        versions.sort_by_cached_key(|version| {
-            let number = version.strip_prefix('v').unwrap_or(version);
-            (
-                Reverse(version_numbers(Some(number))),
-                version.contains('-'),
-            )
-        });
-        Ok(versions)
+        let status = self.archives(environment, arm64, proxy);
+        MiseCatalogData::from_listing(environment, mise_version.as_deref(), &output, status)
     }
 
     pub fn install(
@@ -156,10 +251,38 @@ impl Mise {
             valid_mise_version(version),
             "请输入 Mise 版本，如 latest、22 或 22.14.0"
         );
-        let tool = format!("{}@{version}", tool_selector(mise_install_name(environment)));
+        let mise_version = self.platform_version(environment);
+        let arm64 = mise_compatibility::target_arm64(mise_version.as_deref());
+        if let Some(reason) = Self::install_restriction(environment, version, mise_version.as_deref()) {
+            anyhow::bail!("{} {version} 无法安装。{reason}", environment.label());
+        }
+        if let (Some(target), Some(key)) = (arm64, archive_key(environment, version)) {
+            let available = match environment {
+                Environment::Meilisearch => meili_assets::check(key, target, proxy),
+                _ => self.archives(environment, arm64, proxy).get(key).copied(),
+            };
+            if available == Some(false) {
+                anyhow::bail!("{} {version} 无法安装。{}", environment.label(), missing_archive_reason(environment));
+            }
+        }
+        if let Some(hint) = mise_hints::warning(environment, version, mise_version.as_deref()) {
+            log(hint);
+        }
+        let tool = format!("{}@{version}", target_selector(mise_install_name(environment), arm64));
         let mut command = self.command(&["install", &tool], false);
         command.env("MISE_RAW", "1").env("MISE_COLOR", "0");
-        let result = command::stream(command, &format!("mise install {tool}"), proxy, log);
+        let failure_hint = Mutex::new(None);
+        let result = command::stream(command, &format!("mise install {tool}"), proxy, &|line| {
+            if environment == Environment::Mysql && line.contains("No MySQL URL found for ") {
+                *failure_hint.lock().unwrap() = Some("MySQL 插件未找到适用于当前平台的下载包，请检查下载源或选择其他版本。");
+            } else if let Some(hint) = mise_hints::failure_hint(environment, line) {
+                *failure_hint.lock().unwrap() = Some(hint);
+            }
+            log(line);
+        });
+        if let Some(hint) = failure_hint.into_inner().unwrap() {
+            return result.context(format!("{} {version} 安装失败。{hint}", environment.label()));
+        }
         self.with_backend_hint(environment, result)
     }
 
@@ -186,7 +309,7 @@ impl Mise {
             }),
             "该 Mise 版本已不在安装列表中，请刷新"
         );
-        let tool = format!("{}@{version}", tool_selector(name));
+        let tool = format!("{}@{version}", target_selector(name, self.installed_target(environment)));
         self.run(&["use", "--global", "--pin", &tool], true, None)?;
         Ok(())
     }
@@ -205,29 +328,34 @@ impl Mise {
         let globals = self.run(&["ls", "--global", "--installed", "--json"], true, None)?;
         let globals: MiseVersions = serde_json::from_str(&globals)
             .context("无法确认当前 Mise 全局版本")?;
-        ensure!(!inventory_entries(&globals, name)
+        let arm64 = self.installed_target(environment);
+        ensure!(!inventory_entries(&globals, name, arm64)
             .any(|entry| entry.version == version && entry.active),
             "请先切换 {name} 的 Mise 全局版本");
         let output = self.run(&["ls", "--prunable", "--json"], true, None)
             .context("无法确认版本引用状态，请检查 Mise 版本后重试")?;
         let prunable: MiseVersions = serde_json::from_str(&output)
             .context("无法读取 Mise 可卸载版本列表")?;
-        ensure!(inventory_entries(&prunable, name).any(|entry| entry.version == version),
+        ensure!(inventory_entries(&prunable, name, arm64).any(|entry| entry.version == version),
             "{name} {version} 未列为可卸载版本，可能已被移除或仍被 Mise 配置引用");
-        let tool = format!("{}@{version}", tool_selector(name));
+        let tool = format!("{}@{version}", target_selector(name, arm64));
         let mut process = self.command(&["uninstall", &tool], true);
         process.env("MISE_COLOR", "0");
         command::stream(process, &format!("mise uninstall {tool}"), None, log)
     }
 
     pub fn installed(&self) -> Result<Vec<MiseTool>> {
+        self.installed_with_sources().map(|(tools, _)| tools)
+    }
+
+    pub(crate) fn installed_with_sources(&self) -> Result<(Vec<MiseTool>, crate::tool_sources::ToolSources)> {
         let output = self.run(&["ls", "--installed", "--json"], true, None)?;
         let entries = serde_json::from_str(&output).context("无法读取 Mise 版本列表")?;
         let globals = self
             .run(&["ls", "--global", "--installed", "--json"], true, None)
             .ok()
             .and_then(|output| serde_json::from_str(&output).ok());
-        Ok(self.installed_tools(&entries, globals.as_ref()))
+        Ok((self.installed_tools(&entries, globals.as_ref()), crate::tool_sources::mise_sources(&entries)))
     }
 
     fn installed_tools(&self, entries: &MiseVersions, globals: Option<&MiseVersions>) -> Vec<MiseTool> {
@@ -236,12 +364,14 @@ impl Mise {
             let Some(environment) = mise_environment(name) else {
                 continue;
             };
+            let arm64 = self.installed_target(environment);
+            let selector = target_selector(name, arm64);
             for entry in versions.iter().filter(|entry| entry.installed) {
                 let install_path = entry.install_path.clone().filter(|path| path.is_absolute());
                 let (executable, cargo_executable) =
-                    self.tool_paths(environment, name, &entry.version, install_path.as_deref());
+                    self.tool_paths(environment, &selector, &entry.version, install_path.as_deref());
                 let active = globals.map(|entries| {
-                    inventory_entries(entries, name).any(|global| {
+                    inventory_entries(entries, name, arm64).any(|global| {
                         global.active
                             && global.installed
                             && global.version == entry.version
@@ -273,7 +403,7 @@ impl Mise {
     fn tool_paths(
         &self,
         environment: Environment,
-        name: &str,
+        selector: &str,
         version: &str,
         install_path: Option<&Path>,
     ) -> (Option<PathBuf>, Option<PathBuf>) {
@@ -286,9 +416,10 @@ impl Mise {
                 .filter(|path| is_executable(path));
             return (executable, None);
         }
-        let tool = format!("{}@{version}", tool_selector(name));
+        let tool = format!("{selector}@{version}");
+        let rust = matches!(selector, "rust" | "core:rust");
         let selector = format!("--tool={tool}");
-        if matches!(name, "rust" | "core:rust")
+        if rust
             && let Some(rustup) = self
                 .executable_path(&["which", "rustup", &selector])
                 .or_else(|| {
@@ -334,7 +465,7 @@ impl Mise {
         let command = self.command(args, offline);
         let operation = format!("mise {}", args.join(" "));
         let timeout = match args {
-            ["--version" | "ls" | "which" | "backends", ..] | ["config", "ls", ..]
+            ["--version" | "ls" | "which" | "backends" | "tool", ..] | ["config", "ls", ..]
             | ["exec", _, "--", _, "which", ..] => 15,
             ["ls-remote", ..] => 60,
             _ => return command::output(command, &operation, proxy),
@@ -406,14 +537,14 @@ fn backend_selector(name: &str) -> &str {
     }
 }
 
-fn tool_selector(name: &str) -> std::borrow::Cow<'_, str> {
+fn target_selector(name: &str, arm64: Option<bool>) -> std::borrow::Cow<'_, str> {
     if let Some((backend, options)) = name.split_once('[') {
         return format!("{}[{options}", backend_selector(backend)).into();
     }
     let backend = backend_selector(name);
     if backend == "github:meilisearch/meilisearch" {
-        let arch = if cfg!(target_arch = "aarch64") { "apple-silicon" } else { "amd64" };
-        return format!("{backend}[asset_pattern=meilisearch-macos-{arch},bin=meilisearch]").into();
+        let asset = meili_assets::binary(arm64.unwrap_or(cfg!(target_arch = "aarch64")));
+        return format!("{backend}[asset_pattern={asset},bin=meilisearch]").into();
     }
     backend.into()
 }
@@ -461,24 +592,25 @@ pub(crate) fn valid_mise_version(version: &str) -> bool {
 }
 
 #[derive(Deserialize)]
-struct MiseVersion {
-    version: String,
-    install_path: Option<PathBuf>,
+pub(crate) struct MiseVersion {
+    pub(crate) version: String,
+    pub(crate) install_path: Option<PathBuf>,
     #[serde(default)]
-    installed: bool,
+    pub(crate) installed: bool,
     #[serde(default)]
     active: bool,
 }
 
-type MiseVersions = BTreeMap<String, Vec<MiseVersion>>;
+pub(crate) type MiseVersions = BTreeMap<String, Vec<MiseVersion>>;
 
 fn inventory_entries<'a>(
     entries: &'a MiseVersions,
     name: &'a str,
+    arm64: Option<bool>,
 ) -> impl Iterator<Item = &'a MiseVersion> {
-    let selector = tool_selector(name);
+    let selector = target_selector(name, arm64);
     entries.iter()
-        .filter(move |(key, _)| tool_selector(key) == selector)
+        .filter(move |(key, _)| target_selector(key, arm64) == selector)
         .flat_map(|(_, versions)| versions)
 }
 
@@ -497,15 +629,90 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn catalog_filters_only_known_missing_assets_and_expires_restrictions() -> Result<()> {
+        for (environment, missing, key) in [
+            (Environment::Flutter, "v1.0.0-stable", "1.0.0"),
+            (Environment::Meilisearch, "v1.56.2", "1.56.2"),
+        ] {
+            let output = format!("{missing}\n2.1.0\n2.0.0\n2.1.0\n");
+            let mut catalog = MiseCatalogData::from_listing(environment, Some("macos-arm64"), &output,
+                BTreeMap::from([(key.to_owned(), false), ("2.0.0".to_owned(), true)]))?;
+            assert_eq!(catalog.versions, ["2.1.0", "2.0.0"]);
+            assert!(catalog.restriction(missing).is_some());
+            assert!(catalog.restriction(key).is_some());
+            assert!(catalog.restriction("latest").is_none());
+            assert!(catalog.restriction("1.0").is_none());
+            catalog.checked_at -= Duration::from_secs(301);
+            assert!(catalog.restriction(key).is_none());
+            let unknown = MiseCatalogData::from_listing(environment, None, &output, BTreeMap::new())?;
+            assert!(unknown.versions.iter().any(|version| version == missing));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn meilisearch_selector_preserves_explicit_patterns_and_matches_the_checked_asset() {
+        let backend = mise_install_name(Environment::Meilisearch);
+        for arm in [true, false] {
+            let selected = target_selector(backend, Some(arm));
+            assert!(selected.contains(meili_assets::binary(arm)));
+            assert_eq!(target_selector(&selected, Some(!arm)), selected);
+            assert_eq!(target_selector("github-meilisearch-meilisearch", Some(arm)), selected);
+        }
+    }
+
+    #[test]
+    fn mysql_archive_filter_uses_mise_architecture_and_allows_version_prefixes() {
+        let arm = Some("2026.5.8 macos-arm64 (2026-05-14)");
+        for version in ["5", "5.7", "5.7.31", "v8.0.25"] {
+            assert!(Mise::install_restriction(Environment::Mysql, version, arm).is_some());
+            assert!(Mise::install_restriction(Environment::Mysql, version, Some("2026.5.8 macos-x64")).is_none());
+            assert!(Mise::install_restriction(Environment::Mysql, version, None).is_none());
+            assert!(Mise::install_restriction(Environment::Redis, version, arm).is_none());
+        }
+        for version in ["8", "8.0", "8.0.26", "8.4.13.1", "9.6.0", "latest"] {
+            assert!(Mise::install_restriction(Environment::Mysql, version, arm).is_none());
+        }
+    }
+
+    #[test]
+    fn mysql_catalog_and_manual_installs_share_the_archive_filter() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mise = Mise::for_test(home.path());
+        fs::write(mise.path(), r#"#!/bin/sh
+case "$1" in
+  --version) echo '2026.5.8 macos-arm64 (2026-05-14)' ;;
+  ls-remote)
+    [ "$2" = vfox:jdx/vfox-mysql ] || exit 2
+    printf '%s\n' 5.7.31 8.0.25 8.0.26 8.4.0 ;;
+  install)
+    echo "$2" > invoked
+    echo 'mise ERROR No MySQL URL found for 8.4.0' >&2
+    exit 1 ;;
+  *) exit 2 ;;
+esac
+"#)?;
+        fs::set_permissions(mise.path(), fs::Permissions::from_mode(0o700))?;
+        assert_eq!(mise.available_versions(Environment::Mysql, None)?.versions, ["8.4.0", "8.0.26"]);
+        let error = mise.install(Environment::Mysql, "5.7.31", None, &|_| {}).unwrap_err();
+        assert!(error.to_string().contains("ARM64"));
+        assert!(!home.path().join("invoked").exists());
+        let error = mise.install(Environment::Mysql, "8.4.0", None, &|_| {}).unwrap_err();
+        assert!(error.to_string().contains("未找到适用于当前平台"));
+        assert_eq!(fs::read_to_string(home.path().join("invoked"))?.trim(), "vfox:jdx/vfox-mysql@8.4.0");
+        Ok(())
+    }
+
+    #[test]
     fn service_catalog_selectors_recognize_installed_backend_names() {
         for environment in [Environment::Nginx, Environment::Mysql, Environment::Redis,
             Environment::Postgresql, Environment::Meilisearch, Environment::Php]
         {
-            let selector = tool_selector(mise_install_name(environment));
+            let selector = target_selector(mise_install_name(environment), None);
             assert_eq!(mise_environment(&selector), Some(environment));
-            assert_eq!(tool_selector(&selector), selector);
+            assert_eq!(target_selector(&selector, None), selector);
         }
-        assert_eq!(tool_selector("conda-nginx"), "conda:nginx");
+        assert_eq!(target_selector("conda-nginx", None), "conda:nginx");
         assert_eq!(mise_environment("conda-redis-server"), Some(Environment::Redis));
         assert_eq!(mise_environment("vfox-jdx-vfox-mysql"), Some(Environment::Mysql));
         assert_eq!(mise_environment("conda:mariadb"), None);
@@ -532,7 +739,7 @@ printf '%s\n' 22.9.1 22.10.0-rc.1 v24.1.0 22.10.0 v24.1.0 'not a version'
                 executable,
             };
             assert_eq!(
-                mise.available_versions(Environment::Node, Some("http://127.0.0.1:7890"))?,
+                mise.available_versions(Environment::Node, Some("http://127.0.0.1:7890"))?.versions,
                 ["v24.1.0", "22.10.0", "22.10.0-rc.1", "22.9.1"]
             );
             Ok(())
